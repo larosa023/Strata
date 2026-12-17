@@ -14,6 +14,8 @@ struct Item {
     // Drive rows on the This PC page
     uint64_t total = 0, freeBytes = 0;
     std::wstring path;   // full path for drive rows; empty for normal items
+    uint32_t group = 0;  // duplicate finder: which set of identical files this belongs to
+    uint8_t cmp = 0;     // folder compare: CmpState (compare.h)
 };
 
 struct Listing {

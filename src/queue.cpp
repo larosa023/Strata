@@ -3,6 +3,8 @@
 #include "fs.h"
 #include <objbase.h>
 #include <bcrypt.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -20,6 +22,7 @@ struct Job {
     std::atomic<bool> cancel{false};
     std::atomic<bool> paused{false};
     HANDLE resume = nullptr;                                     // signaled while not paused
+    bool sync = false;                                           // folder compare: older destinations go to the Recycle Bin
 };
 }  // namespace
 
@@ -162,6 +165,162 @@ static bool Sha256File(const std::wstring& path, std::vector<unsigned char>& out
     return ok;
 }
 
+// Folder sync replaces older files: they go to the Recycle Bin first, but only on drives that have one
+static bool HasRecycleBin(const std::wstring& path) {
+    std::wstring vol = VolumeOf(path);
+    return !vol.empty() && GetDriveTypeW(vol.c_str()) == DRIVE_FIXED;
+}
+static bool RecycleOne(const std::wstring& path) {
+    std::wstring from = path;
+    from.push_back(L'\0');
+    SHFILEOPSTRUCTW op{};
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.c_str();
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_NO_UI;
+    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+}
+
+// ---------------------------------------------------------------- zip / extract helpers (Windows' own tools, no installs)
+static std::wstring SystemTool(const wchar_t* rel) {
+    wchar_t sys[MAX_PATH] = {};
+    GetSystemDirectoryW(sys, MAX_PATH);
+    return std::wstring(sys) + L"\\" + rel;
+}
+
+static std::wstring Base64(const std::string& bytes) {
+    static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::wstring out;
+    size_t i = 0;
+    for (; i + 2 < bytes.size(); i += 3) {
+        uint32_t v = ((uint8_t)bytes[i] << 16) | ((uint8_t)bytes[i + 1] << 8) | (uint8_t)bytes[i + 2];
+        out += k[v >> 18]; out += k[(v >> 12) & 63]; out += k[(v >> 6) & 63]; out += k[v & 63];
+    }
+    if (i + 1 == bytes.size()) {
+        uint32_t v = (uint8_t)bytes[i] << 16;
+        out += k[v >> 18]; out += k[(v >> 12) & 63]; out += L"==";
+    } else if (i + 2 == bytes.size()) {
+        uint32_t v = ((uint8_t)bytes[i] << 16) | ((uint8_t)bytes[i + 1] << 8);
+        out += k[v >> 18]; out += k[(v >> 12) & 63]; out += k[(v >> 6) & 63]; out += L'=';
+    }
+    return out;
+}
+
+// PowerShell -EncodedCommand takes the script as UTF-16LE in base64
+static std::wstring EncodedScript(const std::wstring& script) {
+    std::string raw((const char*)script.data(), script.size() * sizeof(wchar_t));
+    return Base64(raw);
+}
+
+static std::string ToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+static std::wstring FromUtf8(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+static bool WriteJobFile(const std::wstring& path, const std::vector<std::wstring>& lines) {
+    std::string body = "\xEF\xBB\xBF";
+    for (auto& l : lines) { body += ToUtf8(l); body += "\r\n"; }
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    bool ok = WriteFile(h, body.data(), (DWORD)body.size(), &w, nullptr) && w == body.size();
+    CloseHandle(h);
+    return ok;
+}
+
+static void SuspendProcess(DWORD pid, bool suspend) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID != pid) continue;
+            HANDLE th = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+            if (!th) continue;
+            if (suspend) SuspendThread(th); else ResumeThread(th);
+            CloseHandle(th);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+}
+
+static void RemoveTree(const std::wstring& path) {
+    DWORD a = GetFileAttributesW(path.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES) return;
+    if ((a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(PathJoin(path, L"*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+                RemoveTree(PathJoin(path, fd.cFileName));
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        RemoveDirectoryW(path.c_str());
+    } else {
+        SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (a & FILE_ATTRIBUTE_DIRECTORY) RemoveDirectoryW(path.c_str()); else DeleteFileW(path.c_str());
+    }
+}
+
+static const wchar_t* kZipScript =
+    L"$ErrorActionPreference='Stop'\n"
+    L"[Console]::OutputEncoding=[Text.Encoding]::UTF8\n"
+    L"Add-Type -AssemblyName System.IO.Compression\n"
+    L"Add-Type -AssemblyName System.IO.Compression.FileSystem\n"
+    L"function Msg($x){$m=$x.Exception;while($m.InnerException){$m=$m.InnerException};$m.Message}\n"
+    L"$l=[IO.File]::ReadAllLines($job,[Text.Encoding]::UTF8)\n"
+    L"$fs=[IO.File]::Open($l[0],[IO.FileMode]::CreateNew)\n"
+    L"$z=New-Object IO.Compression.ZipArchive($fs,[IO.Compression.ZipArchiveMode]::Create)\n"
+    L"$lvl=[IO.Compression.CompressionLevel]::Optimal\n"
+    L"for($i=1;$i -lt $l.Length;$i++){\n"
+    L" if($l[$i] -eq ''){continue}\n"
+    L" $p=$l[$i].Split([char]9)\n"
+    L" try{\n"
+    L"  if($p[0] -eq 'D'){[void]$z.CreateEntry($p[1])}\n"
+    L"  else{[void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z,$p[2],$p[1],$lvl)}\n"
+    L"  [Console]::WriteLine('+')\n"
+    L" }catch{[Console]::WriteLine('!'+$p[$p.Length-1]+'  '+(Msg $_))}\n"
+    L"}\n"
+    L"$z.Dispose();$fs.Dispose()\n"
+    L"[Console]::WriteLine('ok')\n";
+
+static const wchar_t* kUnzipScript =
+    L"$ErrorActionPreference='Stop'\n"
+    L"[Console]::OutputEncoding=[Text.Encoding]::UTF8\n"
+    L"Add-Type -AssemblyName System.IO.Compression\n"
+    L"Add-Type -AssemblyName System.IO.Compression.FileSystem\n"
+    L"function Msg($x){$m=$x.Exception;while($m.InnerException){$m=$m.InnerException};$m.Message}\n"
+    L"$l=[IO.File]::ReadAllLines($job,[Text.Encoding]::UTF8)\n"
+    L"$dest=[IO.Path]::GetFullPath($l[1]);if(-not $dest.EndsWith('\\')){$dest+='\\'}\n"
+    L"$z=[IO.Compression.ZipFile]::OpenRead($l[0])\n"
+    L"$n=0;$b=0;foreach($e in $z.Entries){$n++;$b+=$e.Length}\n"
+    L"[Console]::WriteLine('T'+$n+' '+$b)\n"
+    L"foreach($e in $z.Entries){\n"
+    L" try{\n"
+    L"  $name=$e.FullName.Replace('/','\\')\n"
+    L"  $t=[IO.Path]::GetFullPath([IO.Path]::Combine($dest,$name))\n"
+    L"  if(-not $t.StartsWith($dest,[StringComparison]::OrdinalIgnoreCase)){throw 'it points outside the folder, so it was skipped'}\n"
+    L"  if($name.EndsWith('\\')){[void][IO.Directory]::CreateDirectory($t)}\n"
+    L"  else{[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($t));[IO.Compression.ZipFileExtensions]::ExtractToFile($e,$t,$true)}\n"
+    L"  [Console]::WriteLine('+'+$e.Length)\n"
+    L" }catch{[Console]::WriteLine('!'+$e.FullName+'  '+(Msg $_))}\n"
+    L"}\n"
+    L"$z.Dispose()\n"
+    L"[Console]::WriteLine('ok')\n";
+
 // ---------------------------------------------------------------- the copy engine
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
 struct Entry { std::wstring src, dst; bool dir; uint64_t size; };
@@ -294,6 +453,8 @@ struct Runner {
         if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES) {
             if (_wcsicmp(dst.c_str(), e.src.c_str()) == 0) {
                 dst = CopyName(dst);
+            } else if (job->sync && !IsDirectory(dst) && HasRecycleBin(dst) && RecycleOne(dst)) {
+                result->replaced.push_back(dst);   // the older copy is in the Recycle Bin; undo brings it back
             } else {
                 int a = conflictAll;
                 if (a < 0) {
@@ -332,7 +493,286 @@ struct Runner {
         return true;
     }
 
+    // Runs one of Windows' own command-line tools hidden, feeding each output line to `onLine`.
+    // Honors pause (suspends the tool) and cancel (stops it). Returns the exit code, -1 when cancelled, -2 when it couldn't start.
+    int RunTool(const std::wstring& exe, const std::wstring& cmdline, const std::wstring& cwd, const std::function<void(const std::string&)>& onLine) {
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        HANDLE rd = nullptr, wr = nullptr;
+        if (!CreatePipe(&rd, &wr, &sa, 0)) return -2;
+        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+        HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        si.hStdInput = nul;
+        si.hStdOutput = wr;
+        si.hStdError = wr;
+        PROCESS_INFORMATION pi{};
+        std::wstring cl = cmdline;
+        BOOL started = CreateProcessW(exe.c_str(), &cl[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr,
+                                      cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
+        DWORD startErr = GetLastError();
+        CloseHandle(wr);
+        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+        if (!started) {
+            CloseHandle(rd);
+            Log(L"Couldn't start %ls (%lu)", exe.c_str(), startErr);
+            return -2;
+        }
+        std::string pending;
+        auto drain = [&] {
+            DWORD avail = 0;
+            while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail) {
+                char buf[4096];
+                DWORD got = 0;
+                if (!ReadFile(rd, buf, std::min<DWORD>(avail, sizeof(buf)), &got, nullptr) || !got) break;
+                pending.append(buf, got);
+                size_t nl;
+                while ((nl = pending.find('\n')) != std::string::npos) {
+                    std::string line = pending.substr(0, nl);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    pending.erase(0, nl + 1);
+                    onLine(line);
+                }
+            }
+        };
+        int code = -1;
+        for (;;) {
+            drain();
+            if (job->cancel) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 3000); break; }
+            if (job->paused) {
+                SuspendProcess(pi.dwProcessId, true);
+                Update([](JobInfo& i) { i.state = JobState::Paused; i.bytesPerSec = 0; }, true);
+                WaitForSingleObject(job->resume, INFINITE);
+                SuspendProcess(pi.dwProcessId, false);
+                Update([](JobInfo& i) { if (i.state == JobState::Paused) i.state = JobState::Running; }, true);
+                continue;
+            }
+            if (WaitForSingleObject(pi.hProcess, 60) == WAIT_OBJECT_0) {
+                drain();
+                if (!pending.empty()) { onLine(pending); pending.clear(); }
+                DWORD ec = 1;
+                GetExitCodeProcess(pi.hProcess, &ec);
+                code = (int)ec;
+                break;
+            }
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(rd);
+        return job->cancel ? -1 : code;
+    }
+
+    int RunPowerShell(const wchar_t* script, const std::wstring& jobFile, const std::function<void(const std::string&)>& onLine) {
+        std::wstring quoted = jobFile;
+        for (size_t k = 0; (k = quoted.find(L'\'', k)) != std::wstring::npos; k += 2) quoted.insert(k, 1, L'\'');
+        std::wstring full = L"$job='" + quoted + L"'\n" + script;
+        std::wstring exe = SystemTool(L"WindowsPowerShell\\v1.0\\powershell.exe");
+        return RunTool(exe, L"\"" + exe + L"\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + EncodedScript(full),
+                       L"", onLine);
+    }
+
+    std::wstring TempJobFile() {
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        return PathJoin(tmp, L"strata-job-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(job->info.id) + L".txt");
+    }
+
+    void Problem(const std::wstring& what) {
+        Update([&](JobInfo& i) { i.errors++; i.lastError = what; });
+        Log(L"Archive job %d: %ls", job->info.id, what.c_str());
+    }
+
+    void Finish() {
+        Update([&](JobInfo& i) {
+            i.state = job->cancel ? JobState::Cancelled : (i.errors && result->created.empty()) ? JobState::Failed : JobState::Done;
+            i.current.clear();
+            i.bytesPerSec = 0;
+            i.etaSec = -1;
+            i.doneBytes = i.totalBytes;
+        }, true);
+    }
+
+    // Plan a zip: entry names use '/', folders get their own entries so empty ones survive
+    void ZipScan(const std::wstring& path, const std::wstring& entry, std::vector<std::wstring>& lines, uint64_t& bytes, std::vector<uint64_t>& sizes) {
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) { Problem(L"Couldn't read " + path); return; }
+        if (!(fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            uint64_t sz = ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+            lines.push_back(L"F\t" + entry + L"\t" + path);
+            sizes.push_back(sz);
+            bytes += sz;
+            return;
+        }
+        lines.push_back(L"D\t" + entry + L"/");
+        sizes.push_back(0);
+        if (fa.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return;   // never follow junctions
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileExW(PathJoin(path, L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (h == INVALID_HANDLE_VALUE) return;
+        do {
+            if (job->cancel) break;
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            ZipScan(PathJoin(path, fd.cFileName), entry + L"/" + fd.cFileName, lines, bytes, sizes);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+
+    void RunZip() {
+        Update([](JobInfo& i) { i.state = JobState::Scanning; }, true);
+        std::wstring zipPath = job->pairs.empty() ? L"" : job->pairs[0].second;
+        if (GetFileAttributesW(zipPath.c_str()) != INVALID_FILE_ATTRIBUTES) zipPath = KeepBothName(zipPath);
+        std::wstring partial = zipPath + L".partial";
+        DeleteFileW(partial.c_str());
+        std::vector<std::wstring> lines{partial};
+        std::vector<uint64_t> sizes{0};
+        uint64_t total = 0;
+        for (auto& p : job->pairs) {
+            if (job->cancel) break;
+            ZipScan(p.first, PathLeaf(p.first), lines, total, sizes);
+        }
+        size_t files = 0;
+        for (auto& l : lines) if (l.size() > 1 && l[0] == L'F') ++files;
+        Update([&](JobInfo& i) { i.totalBytes = total; i.totalFiles = files; i.state = JobState::Running; i.current = PathLeaf(zipPath); }, true);
+        std::wstring jf = TempJobFile();
+        if (!job->cancel) {
+            if (!WriteJobFile(jf, lines)) Problem(L"Couldn't write a temporary file");
+            else {
+                size_t k = 0;
+                uint64_t done = 0;
+                bool ok = false;
+                int code = RunPowerShell(kZipScript, jf, [&](const std::string& line) {
+                    if (line == "ok") { ok = true; return; }
+                    if (!line.empty() && (line[0] == '+' || line[0] == '!')) {
+                        ++k;
+                        if (k < sizes.size()) done += sizes[k];
+                        if (line[0] == '!') Problem(L"Couldn't add " + FromUtf8(line.substr(1)));
+                        else if (k < lines.size() && lines[k][0] == L'F') Update([](JobInfo& i) { i.doneFiles++; });
+                        Progress(done);
+                        return;
+                    }
+                    if (!line.empty() && !ok) Update([&](JobInfo& i) { i.lastError = FromUtf8(line); });
+                });
+                if (code == -2) Problem(L"Windows PowerShell couldn't be started, so the zip wasn't made");
+                else if (!job->cancel && (!ok || code != 0)) Problem(L"The zip couldn't be made" + (job->info.lastError.empty() ? L"" : L": " + job->info.lastError));
+                if (ok && code == 0 && !job->cancel) {
+                    if (MoveFileExW(partial.c_str(), zipPath.c_str(), 0)) result->created.push_back(zipPath);
+                    else Problem(L"Couldn't name the zip " + PathLeaf(zipPath));
+                }
+            }
+            DeleteFileW(jf.c_str());
+        }
+        DeleteFileW(partial.c_str());
+        Finish();
+    }
+
+    void RunExtract() {
+        Update([](JobInfo& i) { i.state = JobState::Scanning; }, true);
+        std::wstring archive = job->pairs.empty() ? L"" : job->pairs[0].first;
+        std::wstring parent = job->pairs.empty() ? L"" : job->pairs[0].second;
+        std::wstring leaf = PathLeaf(archive), base = leaf;
+        size_t dot = base.find_last_of(L'.');
+        std::wstring ext = dot == std::wstring::npos ? L"" : ToLower(base.substr(dot));
+        if (dot != std::wstring::npos && dot > 0) base = base.substr(0, dot);
+        if (base.size() > 4 && _wcsicmp(base.c_str() + base.size() - 4, L".tar") == 0) base = base.substr(0, base.size() - 4);   // x.tar.gz
+        std::wstring dest = PathJoin(parent, base);
+        if (GetFileAttributesW(dest.c_str()) != INVALID_FILE_ATTRIBUTES) dest = KeepBothName(dest);
+        if (!CreateDirectoryW(dest.c_str(), nullptr)) {
+            Problem(L"Couldn't create the folder " + dest + L" (" + ErrorText(GetLastError()) + L")");
+            Finish();
+            return;
+        }
+        Update([&](JobInfo& i) { i.state = JobState::Running; i.current = leaf; }, true);
+        bool ok = false;
+        int code = 0;
+        uint64_t done = 0;
+        if (ext == L".zip") {
+            std::wstring jf = TempJobFile();
+            if (!WriteJobFile(jf, {archive, dest})) Problem(L"Couldn't write a temporary file");
+            else {
+                code = RunPowerShell(kUnzipScript, jf, [&](const std::string& line) {
+                    if (line == "ok") { ok = true; return; }
+                    if (line.size() > 1 && line[0] == 'T') {
+                        unsigned long long n = 0, b = 0;
+                        sscanf(line.c_str() + 1, "%llu %llu", &n, &b);
+                        Update([&](JobInfo& i) { i.totalFiles = (size_t)n; i.totalBytes = b; }, true);
+                        return;
+                    }
+                    if (!line.empty() && line[0] == '+') {
+                        done += strtoull(line.c_str() + 1, nullptr, 10);
+                        Update([](JobInfo& i) { i.doneFiles++; });
+                        Progress(done);
+                        return;
+                    }
+                    if (!line.empty() && line[0] == '!') { Problem(L"Couldn't extract " + FromUtf8(line.substr(1))); return; }
+                    if (!line.empty() && !ok) Update([&](JobInfo& i) { i.lastError = FromUtf8(line); });
+                });
+                DeleteFileW(jf.c_str());
+            }
+            if (code == -2) Problem(L"Windows PowerShell couldn't be started, so nothing was extracted");
+        } else {
+            // 7z, rar, tar, tar.gz and friends: Windows' built-in tar
+            std::wstring arc = archive;
+            for (wchar_t ch : arc) if (ch > 127) {
+                wchar_t sp[MAX_PATH] = {};
+                if (GetShortPathNameW(archive.c_str(), sp, MAX_PATH)) arc = sp;
+                break;
+            }
+            std::wstring tar = SystemTool(L"tar.exe");
+            code = RunTool(tar, L"\"" + tar + L"\" -x -v -f \"" + arc + L"\"", dest, [&](const std::string& line) {
+                if (line.size() > 2 && line[0] == 'x' && line[1] == ' ') {
+                    Update([&](JobInfo& i) { i.doneFiles++; i.current = FromUtf8(line.substr(2)); });
+                    return;
+                }
+                if (!line.empty()) Update([&](JobInfo& i) { i.lastError = FromUtf8(line); });
+            });
+            ok = code == 0;
+            if (code == -2) Problem(L"Windows' tar tool couldn't be started (it comes with Windows 10 1803 and later)");
+        }
+        if (job->cancel) { RemoveTree(dest); Finish(); return; }
+        if (!ok || code != 0) {
+            if (code != -2) Problem(L"Some files couldn't be extracted" + (job->info.lastError.empty() ? L"" : L": " + job->info.lastError));
+        }
+        // nothing came out: remove the empty folder
+        bool empty = true;
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(PathJoin(dest, L"*").c_str(), &fd);
+        std::wstring only;
+        int count = 0;
+        bool onlyIsDir = false;
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+                empty = false;
+                ++count;
+                only = fd.cFileName;
+                onlyIsDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        if (empty) { RemoveDirectoryW(dest.c_str()); Finish(); return; }
+        // the archive held one folder: use it instead of a folder inside a folder
+        if (count == 1 && onlyIsDir) {
+            std::wstring inner = PathJoin(dest, only), target = PathJoin(parent, only);
+            if (_wcsicmp(only.c_str(), PathLeaf(dest).c_str()) == 0) {
+                std::wstring tmp = dest + L".strata-tmp";
+                if (MoveFileExW(inner.c_str(), tmp.c_str(), 0)) {
+                    if (RemoveDirectoryW(dest.c_str()) && MoveFileExW(tmp.c_str(), dest.c_str(), 0)) {}
+                    else MoveFileExW(tmp.c_str(), inner.c_str(), 0);
+                }
+            } else if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES && MoveFileExW(inner.c_str(), target.c_str(), 0)) {
+                RemoveDirectoryW(dest.c_str());
+                dest = target;
+            }
+        }
+        result->created.push_back(dest);
+        Finish();
+    }
+
     void Run() {
+        if (job->info.kind == JobKind::Zip) { RunZip(); return; }
+        if (job->info.kind == JobKind::Extract) { RunExtract(); return; }
         JobInfo& info = job->info;
         bool isMove = info.kind == JobKind::Move;
         Update([](JobInfo& i) { i.state = JobState::Scanning; }, true);
@@ -436,7 +876,7 @@ struct Runner {
             if (r != topRenamed.end()) dst = r->second;
             if (GetFileAttributesW(dst.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
             if (isMove) { result->moved.push_back({p.first, dst}); TagsMovedHook(p.first, dst); }
-            else result->created.push_back(dst);
+            else if (std::find(result->replaced.begin(), result->replaced.end(), dst) == result->replaced.end()) result->created.push_back(dst);
         }
         Update([&](JobInfo& i) {
             i.state = job->cancel ? JobState::Cancelled : (i.errors && i.doneFiles == 0 && i.totalFiles) ? JobState::Failed : JobState::Done;
@@ -508,8 +948,9 @@ void QueueInit(HWND notify) {
 }
 
 static int AddJob(JobKind kind, std::vector<std::pair<std::wstring, std::wstring>> pairs, const std::wstring& dest,
-                  const std::wstring& title, bool verify) {
+                  const std::wstring& title, bool verify, bool sync = false) {
     auto job = std::make_shared<Job>();
+    job->sync = sync;
     job->resume = CreateEventW(nullptr, TRUE, TRUE, nullptr);
     job->pairs = std::move(pairs);
     std::lock_guard<std::mutex> l(g_lock);
@@ -540,4 +981,19 @@ int QueueAdd(JobKind kind, const std::vector<std::wstring>& sources, const std::
 
 int QueueAddPairs(JobKind kind, const std::vector<std::pair<std::wstring, std::wstring>>& pairs, const std::wstring& title) {
     return AddJob(kind, pairs, pairs.empty() ? L"" : PathParent(pairs[0].second), title, false);
+}
+
+int QueueAddSync(const std::vector<std::pair<std::wstring, std::wstring>>& pairs, const std::wstring& destFolder, const std::wstring& title) {
+    return AddJob(JobKind::Copy, pairs, destFolder, title, g_config.verifyCopies, true);
+}
+
+int QueueAddZip(const std::vector<std::wstring>& sources, const std::wstring& zipPath) {
+    std::vector<std::pair<std::wstring, std::wstring>> pairs;
+    for (auto& s : sources) pairs.push_back({s, zipPath});
+    std::wstring what = sources.size() == 1 ? L"\"" + PathLeaf(sources[0]) + L"\"" : std::to_wstring(sources.size()) + L" items";
+    return AddJob(JobKind::Zip, std::move(pairs), PathParent(zipPath), L"Zipping " + what + L" into " + PathLeaf(zipPath), false);
+}
+
+int QueueAddExtract(const std::wstring& archive, const std::wstring& destParent) {
+    return AddJob(JobKind::Extract, {{archive, destParent}}, destParent, L"Extracting \"" + PathLeaf(archive) + L"\" to " + PathLeaf(destParent), false);
 }

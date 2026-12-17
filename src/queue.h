@@ -3,7 +3,7 @@
 #pragma once
 #include "common.h"
 
-enum class JobKind { Copy, Move };
+enum class JobKind { Copy, Move, Zip, Extract };
 enum class JobState { Queued, Scanning, Running, Paused, Done, Failed, Cancelled };
 
 struct JobInfo {
@@ -29,7 +29,8 @@ struct JobResult {
     bool ok = false, cancelled = false;
     std::wstring dest;
     std::vector<std::pair<std::wstring, std::wstring>> moved;   // (from, to) top-level items that now live at `to`
-    std::vector<std::wstring> created;                           // top-level items a copy created
+    std::vector<std::wstring> created;                           // top-level items a copy created (or the zip / extracted folder)
+    std::vector<std::wstring> replaced;                          // folder sync: older files that went to the Recycle Bin
     size_t errors = 0, skipped = 0;
     uint64_t bytes = 0;      // total bytes transferred
     size_t files = 0;
@@ -50,6 +51,13 @@ void QueueInit(HWND notify);
 int QueueAdd(JobKind kind, const std::vector<std::wstring>& sources, const std::wstring& destFolder, bool verify);
 // Move explicit (from, to) pairs (used by undo).
 int QueueAddPairs(JobKind kind, const std::vector<std::pair<std::wstring, std::wstring>>& pairs, const std::wstring& title);
+// Folder compare: copy (source file, destination file) pairs. A destination that already exists is
+// older: it goes to the Recycle Bin first (on drives that have one), so undo can bring it back.
+int QueueAddSync(const std::vector<std::pair<std::wstring, std::wstring>>& pairs, const std::wstring& destFolder, const std::wstring& title);
+// Make `zipPath` from `sources` (files and folders that share one parent folder).
+int QueueAddZip(const std::vector<std::wstring>& sources, const std::wstring& zipPath);
+// Extract `archive` into a new folder inside `destParent` (named after the archive).
+int QueueAddExtract(const std::wstring& archive, const std::wstring& destParent);
 void QueuePause(int id, bool pause);
 void QueueCancel(int id);
 void QueueClearFinished();

@@ -27,10 +27,11 @@ struct DlgState {
     ID2D1SolidColorBrush* br = nullptr;
     Canvas cv;
     IDWriteTextFormat *fHead = nullptr, *fBody = nullptr, *fBtn = nullptr, *fIcon = nullptr, *fInput = nullptr, *fSmallIcon = nullptr;
-    TextInput input;
+    std::vector<TextInput> inputs;            // one per field
     // layout (DIPs)
     float W = 440, H = 200;
-    D2D1_RECT_F rcIcon{}, rcHead{}, rcBody{}, rcCheck{}, rcInput{}, rcFooter{};
+    D2D1_RECT_F rcIcon{}, rcHead{}, rcBody{}, rcCheck{}, rcFooter{};
+    std::vector<D2D1_RECT_F> rcInputs, rcLabels;
     std::vector<D2D1_RECT_F> rcBtn;
     float bodyH = 0, bodyScroll = 0;
     int hot = HitNone, pressed = HitNone, focus = HitNone;
@@ -88,8 +89,12 @@ static void Layout(DlgState& s) {
     }
     if (icon) y = std::max(y, s.rcIcon.bottom);
     y += 18;
-    if (s.spec.input) {
-        s.rcInput = RF(x0, y, x1, y + 34);
+    s.rcInputs.clear();
+    s.rcLabels.clear();
+    for (auto& f : s.spec.fields) {
+        if (!f.label.empty()) { s.rcLabels.push_back(RF(x0, y, x1, y + 20)); y += 22; }
+        else s.rcLabels.push_back(RF(x0, y, x0, y));
+        s.rcInputs.push_back(RF(x0, y, x1, y + 34));
         y += 34 + 14;
     }
     if (!s.spec.checkbox.empty()) {
@@ -118,14 +123,16 @@ static int DefaultButton(const DlgState& s) {
 static void Finish(DlgState& s, int id) {
     s.res.id = id;
     s.res.checked = s.spec.checked;
-    s.res.text = s.input.text;
+    s.res.fields.clear();
+    for (auto& in : s.inputs) s.res.fields.push_back(in.text);
+    s.res.text = s.inputs.empty() ? L"" : s.inputs[0].text;
     s.done = true;
 }
 
 static int HitTestDlg(DlgState& s, float x, float y) {
     for (size_t i = 0; i < s.rcBtn.size(); ++i) if (InR(s.rcBtn[i], x, y)) return (int)i;
     if (!s.spec.checkbox.empty() && InR(s.rcCheck, x, y)) return HitCheck;
-    if (s.spec.input && InR(s.rcInput, x, y)) return HitInput;
+    for (size_t k = 0; k < s.rcInputs.size(); ++k) if (InR(s.rcInputs[k], x, y)) return HitInput + (int)k;
     return HitNone;
 }
 
@@ -173,13 +180,17 @@ static void Paint(DlgState& s) {
             s.cv.FillRound(RF(s.rcBody.right - 3, ty, s.rcBody.right, ty + th), 1.5f, Alpha(t.text, 0.25f));
         }
     }
-    if (s.spec.input) {
-        bool f = s.focus == HitInput;
-        s.cv.FillRound(s.rcInput, 6, f ? t.surfaceStrong : t.surface);
-        s.cv.StrokeRound(s.rcInput, 6, f ? t.accent : t.divider, f ? 1.4f : 1.0f);
-        D2D1_RECT_F box = RF(s.rcInput.left + 10, s.rcInput.top, s.rcInput.right - 10, s.rcInput.bottom);
-        if (s.input.text.empty() && !s.spec.inputHint.empty()) s.cv.Text(s.spec.inputHint, s.fInput, box, Alpha(t.subtext, 0.7f));
-        s.input.Draw(s.cv, s.fInput, box, t.text, Alpha(t.accent, 0.35f), t.text, f);
+    for (size_t k = 0; k < s.rcInputs.size() && k < s.inputs.size(); ++k) {
+        const D2D1_RECT_F& rc = s.rcInputs[k];
+        bool f = s.focus == HitInput + (int)k;
+        if (!s.spec.fields[k].label.empty()) s.cv.Text(s.spec.fields[k].label, s.fInput, s.rcLabels[k], Alpha(t.text, 0.75f));
+        s.cv.FillRound(rc, 6, f ? t.surfaceStrong : t.surface);
+        s.cv.StrokeRound(rc, 6, f ? t.accent : t.divider, f ? 1.4f : 1.0f);
+        D2D1_RECT_F box = RF(rc.left + 10, rc.top, rc.right - 10, rc.bottom);
+        if (s.inputs[k].text.empty() && !s.spec.fields[k].hint.empty()) s.cv.Text(s.spec.fields[k].hint, s.fInput, box, Alpha(t.subtext, 0.7f));
+        s.rt->PushAxisAlignedClip(box, D2D1_ANTIALIAS_MODE_ALIASED);
+        s.inputs[k].Draw(s.cv, s.fInput, box, t.text, Alpha(t.accent, 0.35f), t.text, f);
+        s.rt->PopAxisAlignedClip();
     }
     if (!s.spec.checkbox.empty()) {
         float cy = (s.rcCheck.top + s.rcCheck.bottom) / 2;
@@ -220,7 +231,7 @@ static void Paint(DlgState& s) {
 
 static void MoveFocus(DlgState& s, int dir) {
     std::vector<int> order;
-    if (s.spec.input) order.push_back(HitInput);
+    for (size_t k = 0; k < s.inputs.size(); ++k) order.push_back(HitInput + (int)k);
     if (!s.spec.checkbox.empty()) order.push_back(HitCheck);
     for (size_t i = 0; i < s.spec.buttons.size(); ++i) order.push_back((int)i);
     if (order.empty()) return;
@@ -264,7 +275,7 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (h != s->hot) { s->hot = h; InvalidateRect(hwnd, nullptr, FALSE); }
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&tme);
-            SetCursor(LoadCursorW(nullptr, h == HitInput ? IDC_IBEAM : IDC_ARROW));
+            SetCursor(LoadCursorW(nullptr, h >= HitInput ? IDC_IBEAM : IDC_ARROW));
             return 0;
         }
         case WM_SETCURSOR:
@@ -275,10 +286,12 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             float x, y;
             dip(lp, x, y);
             s->pressed = HitTestDlg(*s, x, y);
-            if (s->pressed == HitInput) {
-                s->focus = HitInput;
-                size_t p = s->input.HitTest(s->fInput, RF(s->rcInput.left + 10, s->rcInput.top, s->rcInput.right - 10, s->rcInput.bottom), x);
-                s->input.Select(p, p);
+            if (s->pressed >= HitInput) {
+                int k = s->pressed - HitInput;
+                s->focus = s->pressed;
+                const D2D1_RECT_F& rc = s->rcInputs[k];
+                size_t p = s->inputs[k].HitTest(s->fInput, RF(rc.left + 10, rc.top, rc.right - 10, rc.bottom), x);
+                s->inputs[k].Select(p, p);
             }
             SetCapture(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -311,9 +324,9 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (vk == VK_TAB) { MoveFocus(*s, GetKeyState(VK_SHIFT) < 0 ? -1 : 1); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
-            if (s->focus == HitInput) {
+            if (s->focus >= HitInput) {
                 bool handled = false;
-                s->input.OnKey(hwnd, vk, handled);
+                s->inputs[s->focus - HitInput].OnKey(hwnd, vk, handled);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -338,10 +351,10 @@ static LRESULT CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CHAR:
-            if (s->focus == HitInput && wp >= 0x20) { s->input.OnChar((wchar_t)wp); InvalidateRect(hwnd, nullptr, FALSE); }
+            if (s->focus >= HitInput && wp >= 0x20) { s->inputs[s->focus - HitInput].OnChar((wchar_t)wp); InvalidateRect(hwnd, nullptr, FALSE); }
             return 0;
         case WM_TIMER:
-            if (wp == kCaretTimer && s->focus == HitInput) { s->input.caretOn = !s->input.caretOn; InvalidateRect(hwnd, nullptr, FALSE); }
+            if (wp == kCaretTimer && s->focus >= HitInput) { auto& in = s->inputs[s->focus - HitInput]; in.caretOn = !in.caretOn; InvalidateRect(hwnd, nullptr, FALSE); }
             return 0;
         case WM_ACTIVATE:
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -375,9 +388,10 @@ DlgResult ShowDialog(HWND owner, const DlgSpec& specIn) {
     s.dpi = root ? GetDpiForWindow(root) : GetDpiForSystem();
     s.scale = s.dpi / 96.0f;
     CreateFormats(s);
-    s.input.SetText(s.spec.inputText);
-    s.input.SelectAll();
-    s.focus = s.spec.input ? HitInput : HitNone;
+    if (s.spec.input) s.spec.fields.insert(s.spec.fields.begin(), DlgField{L"", s.spec.inputText, s.spec.inputHint});
+    s.inputs.resize(s.spec.fields.size());
+    for (size_t k = 0; k < s.inputs.size(); ++k) { s.inputs[k].SetText(s.spec.fields[k].text); s.inputs[k].SelectAll(); }
+    s.focus = s.inputs.empty() ? HitNone : HitInput;
     Layout(s);
 
     int w = (int)std::ceil(s.W * s.scale), h = (int)std::ceil(s.H * s.scale);
@@ -393,7 +407,7 @@ DlgResult ShowDialog(HWND owner, const DlgSpec& specIn) {
     y = std::clamp(y, (int)mi.rcWork.top, std::max((int)mi.rcWork.top, (int)mi.rcWork.bottom - h));
 
     s.hwnd = CreateWindowExW(root ? 0 : WS_EX_APPWINDOW, kClass, L"Strata", WS_POPUP, x, y, w, h, root, nullptr, GetModuleHandleW(nullptr), &s);
-    if (!s.hwnd) { ReleaseFormats(s); return {s.spec.cancelId, s.spec.checked, s.spec.inputText}; }
+    if (!s.hwnd) { ReleaseFormats(s); return {s.spec.cancelId, s.spec.checked, s.spec.inputText, {}}; }
     ApplyWindowTheme(s.hwnd, s.th, true);
     if (s.spec.icon == DlgSpec::Warning || s.spec.icon == DlgSpec::Danger) MessageBeep(MB_ICONWARNING);
     bool ownerWasEnabled = root && IsWindowEnabled(root);

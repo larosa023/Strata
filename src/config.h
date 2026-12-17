@@ -27,6 +27,14 @@ struct SessionTab {
     uint32_t color = 0;       // tab color (0 = none)
 };
 
+// A user-defined command on the right-click menu and the Tools menu (Settings > Actions)
+struct CustomAction {
+    std::wstring name;       // "Open in VS Code"
+    std::wstring program;    // "code" or a full path to an .exe, .bat, .cmd or .ps1
+    std::wstring args;       // may use {path} {paths} {folder} {name}
+    bool admin = false;      // run as administrator
+};
+
 // Column ids, in default display order
 enum ColumnId { ColName = 0, ColSize, ColModified, ColType, ColCount };
 
@@ -90,6 +98,12 @@ struct Config {
     bool verifyCopies = false;
     std::wstring conflictDefault = L"ask"; // ask, skip, replace, keepboth
     bool skipErrors = false;
+
+    // ---- Tools
+    std::wstring terminal = L"auto";       // auto (Windows Terminal if installed), wt, pwsh, powershell, cmd
+    std::vector<CustomAction> actions;     // custom right-click actions
+    bool compareContents = false;          // folder compare also checks file contents (slower)
+    bool compareOnlyDiffs = false;         // folder compare hides files that are the same on both sides
 
     // ---- Search
     bool useEverything = true;

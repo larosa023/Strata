@@ -17,6 +17,7 @@
 #include <shellscalingapi.h>
 #include <dwmapi.h>
 #include "index.h"
+#include "actions.h"
 #include <functional>
 #include <map>
 #include <algorithm>
@@ -27,7 +28,7 @@ using namespace gfx;
 
 // ============================================================ control model
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
-enum class CType { Header, Toggle, Choice, Slider, Swatches, Buttons, Info, ThemeGrid, LayoutGrid, PinRow, HiddenRow, TagRow, Notes, UpdateCard, Hero };
+enum class CType { Header, Toggle, Choice, Slider, Swatches, Buttons, Info, ThemeGrid, LayoutGrid, PinRow, HiddenRow, TagRow, ActionRow, Notes, UpdateCard, Hero };
 }  // namespace
 
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
@@ -74,8 +75,8 @@ static bool g_animTimer = false;
 constexpr UINT_PTR TIMER_SANIM = 1;
 
 static const float kSidebarW = 240;
-static const wchar_t* kPageNames[PageCount] = {L"General", L"Layout", L"Themes", L"Search", L"Tags", L"File operations", L"Updates", L"About"};
-static const wchar_t kPageGlyphs[PageCount] = {0xE80F, 0xF0E2, 0xE790, 0xE721, 0xE8EC, 0xE8C8, 0xE895, 0xE946};
+static const wchar_t* kPageNames[PageCount] = {L"General", L"Layout", L"Themes", L"Search", L"Tags", L"File operations", L"Tools", L"Updates", L"About"};
+static const wchar_t kPageGlyphs[PageCount] = {0xE80F, 0xF0E2, 0xE790, 0xE721, 0xE8EC, 0xE8C8, 0xE90F, 0xE895, 0xE946};
 
 static float Dip(int px) { return px * 96.0f / g_dpi; }
 static int Px(float d) { return (int)std::lround(d * g_dpi / 96.0f); }
@@ -482,7 +483,111 @@ static void BuildAbout(std::vector<Ctl>& v) {
     v.push_back(Info(L"Tab switch pane  \x00B7  F5 copy to other pane  \x00B7  F6 move  \x00B7  F2 rename  \x00B7  Del Recycle Bin  \x00B7  Ctrl+Z undo\n"
                      L"Ctrl+K search  \x00B7  Ctrl+L path  \x00B7  Space preview  \x00B7  Ctrl+G grid  \x00B7  Ctrl+\\ dual pane  \x00B7  Ctrl+P preview panel\n"
                      L"Ctrl+T new tab  \x00B7  Ctrl+W close  \x00B7  Ctrl+Shift+T reopen  \x00B7  Alt+\x2190/\x2192 back/forward  \x00B7  Backspace up\n"
-                     L"Ctrl+C / X / V  \x00B7  Ctrl+Shift+C copy path  \x00B7  Ctrl+Shift+N new folder  \x00B7  Ctrl+H hidden items  \x00B7  Ctrl+, settings"));
+                     L"Ctrl+C / X / V  \x00B7  Ctrl+Shift+C copy path  \x00B7  Ctrl+Shift+N new folder  \x00B7  Ctrl+H hidden items  \x00B7  Ctrl+, settings\n"
+                     L"Ctrl+Shift+D compare panes  \x00B7  Ctrl+Shift+U duplicates  \x00B7  Ctrl+Shift+A add to zip  \x00B7  Ctrl+Shift+X extract all  \x00B7  Ctrl+` terminal"));
+}
+
+// ---- Tools: terminal, the user's own actions, compare
+// Edits one action in a dialog (Name, Program, Arguments, Run as administrator). Returns false when cancelled.
+static bool EditAction(CustomAction& a, bool isNew) {
+    std::wstring name = a.name, program = a.program, args = a.args;
+    bool admin = a.admin;
+    for (;;) {
+        DlgSpec d;
+        d.heading = isNew ? L"New action" : L"Edit action";
+        d.body = L"Shows on right-click menus and under Tools. In the arguments, {path} is the selected item, {paths} every selected item, "
+                 L"{folder} the current folder and {name} the item's name. Without any, the selected items go at the end.";
+        d.fields = {{L"Name", name, L"Open in VS Code"}, {L"Program", program, L"code, notepad.exe or a full path"}, {L"Arguments", args, L"{paths}"}};
+        d.checkbox = L"Run as administrator";
+        d.checked = admin;
+        d.buttons = {{2, L"Browse 26"}, {0, L"Cancel"}, {1, isNew ? L"Add" : L"Save", true}};
+        d.cancelId = 0;
+        d.width = 520;
+        DlgResult r = ShowDialog(g_hwnd, d);
+        if (r.fields.size() >= 3) { name = r.fields[0]; program = r.fields[1]; args = r.fields[2]; }
+        admin = r.checked;
+        if (r.id == 0) return false;
+        if (r.id == 2) {
+            std::wstring f = PickFile(false, L"", L"Programs and scripts\0*.exe;*.cmd;*.bat;*.ps1;*.com\0All files\0*.*\0", nullptr);
+            if (!f.empty()) {
+                program = f;
+                if (name.empty()) {
+                    std::wstring leaf = f.substr(f.find_last_of(L'\\') + 1);
+                    size_t dot = leaf.find_last_of(L'.');
+                    name = L"Open with " + (dot == std::wstring::npos ? leaf : leaf.substr(0, dot));
+                }
+            }
+            continue;
+        }
+        auto trim = [](std::wstring& s) {
+            while (!s.empty() && iswspace(s.back())) s.pop_back();
+            while (!s.empty() && iswspace(s.front())) s.erase(s.begin());
+        };
+        trim(name);
+        trim(program);
+        trim(args);
+        if (program.empty()) { NoticeDialog(g_hwnd, L"Which program should it run?", L"Type a program name like notepad.exe, or press Browse.", true); continue; }
+        if (name.empty()) name = program;
+        a.name = name;
+        a.program = program;
+        a.args = args;
+        a.admin = admin;
+        return true;
+    }
+}
+
+static void BuildTools(std::vector<Ctl>& v) {
+    v.push_back(Header(L"Terminal"));
+    v.push_back(Choice(L"Open terminal here uses", L"Ctrl+` opens it in the current folder, Ctrl+Shift+` as administrator. "
+                       L"Automatic picks Windows Terminal when it's installed.",
+                       {L"Automatic", L"Windows Terminal", L"PowerShell 7", L"PowerShell", L"Command Prompt"},
+                       [] { return IndexOf(g_config.terminal, {L"auto", L"wt", L"pwsh", L"powershell", L"cmd"}); },
+                       [](int i) { const wchar_t* o[] = {L"auto", L"wt", L"pwsh", L"powershell", L"cmd"}; g_config.terminal = o[i]; Changed(); }));
+    v.push_back(Header(L"Your actions"));
+    if (g_config.actions.empty())
+        v.push_back(Info(L"Add programs and scripts you use often. They show on right-click menus and under Tools on the command bar, "
+                         L"and Ctrl+Alt+1 to 9 run the first nine."));
+    for (int i = 0; i < (int)g_config.actions.size(); ++i) {
+        const CustomAction& a = g_config.actions[i];
+        Ctl c{CType::ActionRow};
+        c.label = a.name + (i < 9 ? L"   Ctrl+Alt+" + std::to_wstring(i + 1) : L"");
+        c.desc = a.program + (a.args.empty() ? L"" : L" " + a.args) + (a.admin ? L"   (as administrator)" : L"");
+        c.index = i;
+        v.push_back(c);
+    }
+    std::vector<std::pair<std::wstring, std::function<void()>>> add = {{L"Add action", [] {
+        CustomAction a;
+        if (!EditAction(a, true)) return;
+        g_config.actions.push_back(a);
+        Changed();
+        BuildPage();
+    }}};
+    for (auto& p : ActionPresets()) {
+        bool have = false;
+        for (auto& a : g_config.actions) have |= a.name == p.name;
+        if (have) continue;
+        add.push_back({L"Add \"" + p.name + L"\"", [p] {
+            CustomAction a;
+            a.name = p.name;
+            a.program = p.program;
+            a.args = p.args;
+            g_config.actions.push_back(a);
+            Changed();
+            BuildPage();
+        }});
+    }
+    v.push_back(Buttons(nullptr, nullptr, add, 0));
+    v.push_back(Header(L"Compare folders"));
+    v.push_back(Info(L"In dual pane, Ctrl+Shift+D marks what is only on one side, newer, older or different. Tools \x25BE Copy new and newer "
+                     L"brings the other side up to date; the older copies it replaces go to the Recycle Bin, and Ctrl+Z undoes it all."));
+    v.push_back(Toggle(L"Compare contents too", L"Files with the same size are read and compared byte by byte, not just by date. Slower on big folders.",
+                       [] { return g_config.compareContents; }, [](bool b) { g_config.compareContents = b; Changed(); }));
+    v.push_back(Toggle(L"Show only differences", L"Hide what is the same on both sides while comparing.",
+                       [] { return g_config.compareOnlyDiffs; }, [](bool b) { g_config.compareOnlyDiffs = b; Changed(); }));
+    v.push_back(Header(L"Zips and duplicates"));
+    v.push_back(Info(L"Ctrl+Shift+A puts the selection in a new zip. Ctrl+Shift+X extracts the selected archives (.zip, .7z, .rar, .tar and more) "
+                     L"into a folder named after each. Ctrl+Shift+U finds duplicate files in the current folder and its subfolders; "
+                     L"Tools \x25BE selects the extra copies so Delete can send them to the Recycle Bin."));
 }
 
 static void BuildPage() {
@@ -494,6 +599,7 @@ static void BuildPage() {
         case PageSearch: BuildSearch(g_ctls); break;
         case PageTags: BuildTags(g_ctls); break;
         case PageFileOps: BuildFileOps(g_ctls); break;
+        case PageTools: BuildTools(g_ctls); break;
         case PageUpdates: BuildUpdates(g_ctls); break;
         case PageAbout: BuildAbout(g_ctls); break;
     }
@@ -599,7 +705,7 @@ static float CardHeight(const Ctl& c, float width) {
         case CType::Header: return 40;
         case CType::ThemeGrid: { int perRow = std::max(1, (int)((width + 12) / 124)); int rows = (kThemePresetCount + perRow - 1) / perRow; return rows * 112.0f; }
         case CType::LayoutGrid: return 150;
-        case CType::PinRow: case CType::HiddenRow: case CType::TagRow: return 56;
+        case CType::PinRow: case CType::HiddenRow: case CType::TagRow: case CType::ActionRow: return 56;
         case CType::Info: return std::max(52.0f, MeasureHeight(c.desc, g_fDesc, width - 40) + 32);
         case CType::Notes: return MeasureHeight(c.desc, g_fNotes, width - 40) + 32;
         case CType::UpdateCard: return 148;
@@ -902,6 +1008,21 @@ static void Paint() {
                 DrawButton(bx, midY, L"Color", false, i, 0);
                 break;
             }
+            case CType::ActionRow: {
+                g_cv.Glyph(0xE756, g_fIcon, D2D1::RectF(card.left + 12, card.top, card.left + 44, card.bottom), t.subtext);
+                g_cv.Text(c.label, g_fLabel, D2D1::RectF(card.left + 50, card.top + 8, cx1 - 230, midY + 2), t.text);
+                g_cv.Text(c.desc, g_fDesc, D2D1::RectF(card.left + 50, midY + 2, cx1 - 230, card.bottom - 6), t.subtext);
+                float bx = cx1 - 20;
+                bx -= DrawButton(bx, midY, L"Delete", false, i, 2) + 8;
+                bx -= DrawButton(bx, midY, L"Edit", false, i, 1) + 8;
+                if (c.index > 0) {
+                    D2D1_RECT_F r = D2D1::RectF(bx - 36, midY - 16, bx, midY + 16);
+                    if (Hot(i, 0)) g_cv.FillRound(r, 6, t.hover);
+                    g_cv.Glyph(0xE70E, g_fIcon, r, t.text);
+                    AddZone(i, 0, r);
+                }
+                break;
+            }
             case CType::PinRow:
             case CType::HiddenRow: {
                 bool pin = c.type == CType::PinRow;
@@ -1040,6 +1161,18 @@ static void Click(int ci, int part, float x) {
                     TagsRemoveTag(tg.id);
                     g_config.tags.erase(g_config.tags.begin() + c.index);
                 }
+            }
+            Changed();
+            break;
+        }
+        case CType::ActionRow: {
+            int i = c.index;
+            if (i >= (int)g_config.actions.size()) break;
+            if (part == 0 && i > 0) std::swap(g_config.actions[i], g_config.actions[i - 1]);
+            else if (part == 1) { CustomAction a = g_config.actions[i]; if (EditAction(a, false)) g_config.actions[i] = a; }
+            else if (part == 2) {
+                if (!ConfirmDialog(g_hwnd, L"Delete the action \"" + g_config.actions[i].name + L"\"?", L"", L"Delete", true)) break;
+                g_config.actions.erase(g_config.actions.begin() + i);
             }
             Changed();
             break;

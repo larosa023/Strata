@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <iterator>
 
-#define STRATA_VERSION L"0.3.5"
+#define STRATA_VERSION L"0.4.0"
 #define STRATA_WNDCLASS L"StrataMain"
 
 // Messages posted to the main window
@@ -39,6 +39,8 @@ constexpr UINT WM_STRATA_THUMB      = WM_APP + 13; // lParam: ThumbResult*
 constexpr UINT WM_STRATA_GIT        = WM_APP + 14; // lParam: GitResult*
 constexpr UINT WM_STRATA_TRAY       = WM_APP + 15; // tray icon callback
 constexpr UINT WM_STRATA_INDEX      = WM_APP + 16; // whole-PC index progress
+constexpr UINT WM_STRATA_COMPARE    = WM_APP + 17; // lParam: CompareCheck* (folder compare: one folder or file checked)
+constexpr UINT WM_STRATA_DUPES      = WM_APP + 18; // lParam: DupesBatch* (duplicate finder progress / results)
 
 // ---- log.cpp ----
 void LogInit();

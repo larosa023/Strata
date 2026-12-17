@@ -22,6 +22,9 @@
 #include "visits.h"
 #include "versions.h"
 #include "treemap.h"
+#include "compare.h"
+#include "dupes.h"
+#include "actions.h"
 #include <mmsystem.h>
 #include <unordered_map>
 #include <list>
@@ -92,6 +95,13 @@ struct Pane {
     std::unordered_map<int, std::wstring> stackKeys;          // head item -> group key
     std::set<std::wstring> openStacks;                        // expanded groups
     std::wstring changedLabel;               // "What changed" results: "since my last visit" …
+    // compare (dual pane): each item's Item::cmp says how it differs from the other pane
+    bool comparing = false;
+    // duplicate finder results (shown like search results; Item::group is the duplicate set)
+    bool dupes = false;
+    std::wstring dupesPhase;
+    uint64_t dupesHashed = 0, dupesHashTotal = 0, dupesWasted = 0;
+    size_t dupesGroups = 0;
     bool spaceSticky = false;                // Space view follows you into subfolders
     std::vector<D2D1_RECT_F> spaceRects;     // Space view tiles, per view position
     DWORD shownAt = 0;                       // when a newly opened folder appeared (fade-in)
@@ -112,6 +122,8 @@ struct Tab {
     bool locked = false;                     // stays on its folders: navigating opens a new tab
     uint32_t color = 0;                      // tab color (0 = none)
     DWORD born = 0;                          // for the open animation
+    bool compare = false;                    // compare the two panes' folders
+    uint64_t cmpGen = 0;
 };
 }  // namespace
 
@@ -215,6 +227,16 @@ static Pane& OtherPane() { return g_tabs[g_active].pane[1 - g_tabs[g_active].act
 static bool DualMode() { return g_config.layout == L"dual"; }
 // The This PC page lists drives (unless it's showing search results)
 static bool DriveView(const Pane& t) { return t.path.empty() && !t.searchActive; }
+// A pane that shows a real folder (not This PC, search results, a tag or the inside of an archive)
+static bool PlainFolder(const Pane& t) {
+    return !t.path.empty() && !t.searchActive && t.tagFilter.empty() && t.archive.empty() && ArchiveOf(t.path).empty();
+}
+// Both panes show folders that can be compared
+static bool CompareReady(const Tab& tb) {
+    const Pane& a = tb.pane[0];
+    const Pane& b = tb.pane[1];
+    return PlainFolder(a) && PlainFolder(b) && a.loaded && b.loaded && !a.error && !b.error && _wcsicmp(a.path.c_str(), b.path.c_str()) != 0;
+}
 static float Px2Dip(int v) { return v / g_scale; }
 static void Redraw() { if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE); }
 
@@ -468,9 +490,11 @@ static void BuildView(Pane& t) {
     while (!f.empty() && f.back() == L' ') f.pop_back();
     bool focusOn = !t.focusFilter.empty() && !DriveView(t);
     SearchQuery fq = focusOn ? ParseQuery(t.focusFilter) : SearchQuery{};
+    bool onlyDiffs = t.comparing && g_config.compareOnlyDiffs && DualMode();
     for (int i = 0; i < (int)t.items.size(); ++i) {
         const Item& it = t.items[i];
         if (ItemHidden(it)) continue;
+        if (onlyDiffs && it.cmp == CmpSame) continue;
         if (!t.searchActive && !f.empty() && !MatchesFilter(ToLower(it.name), f)) continue;
         if (focusOn) {
             if (!fq.Match(ToLower(it.name), it.isDir(), it.size, it.modified)) continue;
@@ -505,6 +529,12 @@ static void BuildView(Pane& t) {
     std::stable_sort(t.view.begin(), t.view.end(), [&](int ia, int ib) {
         const Item& a = items[ia];
         const Item& b = items[ib];
+        if (t.dupes) {   // duplicate sets stay together (biggest savings first), newest copy first inside each
+            if (a.group != b.group) return a.group < b.group;
+            int c = CompareFileTime(&a.modified, &b.modified);
+            if (c) return c > 0;
+            return StrCmpLogicalW(a.path.c_str(), b.path.c_str()) < 0;
+        }
         if (space) {   // Space view: biggest first
             uint64_t sa = thisPC ? a.total : eff[ia], sb = thisPC ? b.total : eff[ib];
             if (sa != sb) return sa > sb;
@@ -533,7 +563,7 @@ static void BuildView(Pane& t) {
     t.stackCount.assign(t.items.size(), 0);
     t.stackMembers.clear();
     t.stackKeys.clear();
-    if (g_config.stackVersions && !thisPC && !space && !search && t.archive.empty()) {
+    if (g_config.stackVersions && !thisPC && !space && !search && t.archive.empty() && !t.comparing) {
         std::unordered_map<std::wstring, std::vector<int>> groups;
         std::vector<VersionKey> keys(items.size());
         for (int i : t.view) {
@@ -667,9 +697,10 @@ static void SaveFolderView(const Pane& t) {
 }
 
 static void ShowTag(Pane& t, const std::wstring& tagId);
+static void StartDupes(Pane& t);
 
 static void Load(Pane& t, bool keepState) {
-    if (t.searchActive) { StartSearch(t, t.searchQuery); return; }
+    if (t.searchActive) { if (t.dupes) StartDupes(t); else StartSearch(t, t.searchQuery); return; }
     if (!t.tagFilter.empty()) { ShowTag(t, t.tagFilter); return; }
     t.gen = g_nextGen++;
     t.loading = true;
@@ -731,6 +762,7 @@ static void Navigate(Pane& t, const std::wstring& path, bool addHistory = true, 
     t.loaded = false;
     t.filter.SetText(L"");
     t.searchActive = t.searchRunning = false;
+    t.dupes = false;
     t.searchQuery.clear();
     t.tagFilter.clear();
     t.changedLabel.clear();
@@ -754,6 +786,7 @@ static void ShowTag(Pane& t, const std::wstring& tagId) {
     }
     t.tagFilter = tagId;
     t.searchActive = t.searchRunning = false;
+    t.dupes = false;
     t.filter.SetText(L"");
     t.gen = g_nextGen++;
     t.items.clear();
@@ -794,6 +827,7 @@ static void StartSearch(Pane& t, const std::wstring& query) {
     if (q.empty()) return;
     t.gen = g_nextGen++;
     t.searchActive = t.searchRunning = true;
+    t.dupes = false;
     t.searchEverything = t.searchCapped = false;
     t.searchQuery = q;
     t.searchTotal = 0;
@@ -817,6 +851,7 @@ static void EndSearch(Pane& t) {
     KillTimer(g_hwnd, TIMER_SEARCH);
     if (!t.searchActive) return;
     t.searchActive = t.searchRunning = false;
+    t.dupes = false;
     t.searchQuery.clear();
     if (!t.changedLabel.empty()) { t.changedLabel.clear(); ApplyFolderView(t); }
     t.items.clear();
@@ -1099,6 +1134,7 @@ static void TearOffTab(int i) {
 
 static std::wstring PaneTitle(const Pane& t) {
     if (!t.changedLabel.empty() && t.searchActive) return L"Changed " + t.changedLabel;
+    if (t.dupes && t.searchActive) return L"Duplicates in " + (t.path.size() == 3 ? t.path : PathLeaf(t.path));
     if (!t.tagFilter.empty()) {
         if (const TagDef* d = TagDefById(t.tagFilter)) return L"Tag: " + d->name;
     }
@@ -1181,6 +1217,7 @@ struct UndoRec {
     enum Kind { Rename, Move, Copy, Create, Recycle } kind;
     std::vector<std::pair<std::wstring, std::wstring>> pairs;   // Rename / Move: (from, to)
     std::vector<std::wstring> paths;                             // Copy / Create: created items; Recycle: original paths
+    std::vector<std::wstring> replaced;                          // Copy (folder compare): older files that went to the Recycle Bin
 };
 }  // namespace
 static std::vector<UndoRec> g_undo;
@@ -1309,11 +1346,26 @@ static void Undo() {
             break;
         }
         case UndoRec::Copy:
-        case UndoRec::Create:
-            FileOpAsync(g_hwnd, OpKind::Recycle, r.paths, L"");
-            SetStatus(r.kind == UndoRec::Copy ? L"Undid copy (the copies went to the Recycle Bin)" : L"Undid new item");
-            g_undoSkipNextRecycle = true;
+        case UndoRec::Create: {
+            size_t restored = 0;
+            if (!r.replaced.empty()) {
+                // folder compare replaced older files: remove the newer copies and bring the old ones back
+                std::vector<std::wstring> back;
+                for (auto& p : r.replaced) if (DeleteFileW(p.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) back.push_back(p);
+                restored = RestoreFromRecycleBin(g_hwnd, back);
+                touched = r.replaced;
+            }
+            if (!r.paths.empty()) {
+                FileOpAsync(g_hwnd, OpKind::Recycle, r.paths, L"");
+                g_undoSkipNextRecycle = true;
+            }
+            if (r.kind == UndoRec::Create) SetStatus(L"Undid new item");
+            else if (!r.replaced.empty())
+                SetStatus(L"Undid copy (" + std::to_wstring(restored) + L" older " + (restored == 1 ? L"file" : L"files") + L" put back" +
+                          (r.paths.empty() ? L")" : L", the new copies went to the Recycle Bin)"));
+            else SetStatus(L"Undid copy (the copies went to the Recycle Bin)");
             break;
+        }
         case UndoRec::Recycle: {
             size_t n = RestoreFromRecycleBin(g_hwnd, r.paths);
             SetStatus(n ? L"Restored " + std::to_wstring(n) + (n == 1 ? L" item" : L" items") + L" from the Recycle Bin"
@@ -1824,6 +1876,7 @@ static void PaintToolbar() {
     D2D1_RECT_F stb = R(g_rcSearchBox.left + 32, g_rcSearchBox.top, g_rcSearchBox.right - 30, g_rcSearchBox.bottom);
     if (t.filter.text.empty() && !sFocus) {
         g_cv.Text(!t.changedLabel.empty() && t.searchActive ? std::wstring(L"Changed " + t.changedLabel + L" — Esc to go back")
+                  : t.dupes && t.searchActive ? std::wstring(PaneTitle(t) + L" — Esc to go back")
                   : t.path.empty() ? std::wstring(L"Search all drives") : L"Search " + PaneTitle(t), g_fUi, stb, Alpha(g_theme.subtext, 0.8f));
         g_cv.Text(L"Ctrl+K", g_fSmallRight, R(stb.left, stb.top, g_rcSearchBox.right - 10, stb.bottom), Alpha(g_theme.subtext, 0.55f));
     } else {
@@ -1922,7 +1975,7 @@ static void SideMove(ZoneKind k, int from, int to) {
 }
 
 // ============================================================ command bar (New, Cut, Copy, Paste, Rename, Delete, Sort, View …)
-enum CmdId { CmdNew, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdDelete, CmdSort, CmdView, CmdFilter, CmdChanged, CmdUndo, CmdSelectAll, CmdProps, CmdCount };
+enum CmdId { CmdNew, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdDelete, CmdSort, CmdView, CmdFilter, CmdChanged, CmdTools, CmdUndo, CmdSelectAll, CmdProps, CmdCount };
 static std::wstring g_cmdTip;
 static D2D1_RECT_F g_cmdTipAt{};
 
@@ -1949,6 +2002,7 @@ static void PaintCommandBar() {
         {CmdView, 0xE8A9, L"View", true, true, false},
         {CmdFilter, 0xE71C, L"Filter", !DriveView(t), true, false},
         {CmdChanged, 0xE81C, L"Changed", true, true, false},
+        {CmdTools, 0xE90F, L"Tools", true, true, TB().compare || (t.dupes && t.searchActive)},
     };
     std::vector<B> right = {
         {CmdUndo, 0xE7A7, L"Undo", !g_undo.empty(), false, false},
@@ -2051,9 +2105,12 @@ static void SetSort(Pane& t, int col, bool desc) {
     Redraw();
 }
 
+static void ToolsMenu(POINT pt);
+
 static void CommandClicked(int id) {
     Pane& t = T();
     switch (id) {
+        case CmdTools: ToolsMenu(CmdMenuPoint(CmdTools)); break;
         case CmdNew: {
             HMENU m = CreatePopupMenu();
             AppendMenuW(m, MF_STRING, 1, L"Folder\tCtrl+Shift+N");
@@ -2380,7 +2437,19 @@ static void EmptyState(Pane& t) {
     float cx = (t.rcList.left + t.rcList.right) / 2, cy = t.rcList.top + std::min(160.0f, ListViewH(t) * 0.35f);
     std::wstring title, sub;
     wchar_t glyph = 0xE8B7;
-    if (t.searchActive && t.searchRunning) {
+    if (t.dupes && t.searchActive) {
+        glyph = 0xE8C8;
+        std::wstring where = t.path.size() == 3 ? t.path : PathLeaf(t.path);
+        if (t.searchRunning) {
+            title = L"Looking for duplicates\x2026";
+            sub = (t.dupesPhase.empty() ? std::wstring(L"Looking at files") : t.dupesPhase) + L" in " + where;
+            if (t.dupesHashTotal) sub += L" (" + FormatSize(t.dupesHashed) + L" of " + FormatSize(t.dupesHashTotal) + L")";
+            else if (t.searchScanned) sub += L" (" + WithCommas(t.searchScanned) + L" files so far)";
+        } else {
+            title = L"No duplicates";
+            sub = L"Every file in " + where + L" and its subfolders is one of a kind";
+        }
+    } else if (t.searchActive && t.searchRunning) {
         glyph = 0xE721;
         title = L"Searching…";
         sub = t.path.empty() ? L"Looking through every drive" : L"Looking through " + PaneTitle(t) + L" and its subfolders";
@@ -2701,6 +2770,9 @@ static void PaintPane(Pane& t, int paneIdx, const D2D1_RECT_F& area, bool active
             float y = t.rcList.top + v * rh - t.scroll;
             D2D1_RECT_F row = R(t.rcList.left + 6, y + 1, rowRight, y + rh - 1);
             bool sel = t.sel[idx] != 0;
+            if (t.dupes && it.group % 2 == 0) g_cv.Fill(R(t.rcList.left, y, t.rcList.right, y + rh), Alpha(g_theme.text, 0.035f));   // alternate sets
+            if (t.dupes && v > 0 && t.items[t.view[v - 1]].group != it.group)
+                g_cv.Fill(R(t.rcList.left + 10, y - 0.5f, rowRight, y + 0.5f), g_theme.divider);
             if (sel) g_cv.FillRound(row, 6, Alpha(g_theme.accent, listFocus ? 0.24f : 0.11f));
             else if (g_hotRow == v && g_hotPane == paneIdx && g_drag == Drag::None) g_cv.FillRound(row, 6, g_theme.hover);
             if (!g_dropFolder.empty() && it.isDir() && _wcsicmp(full.c_str(), g_dropFolder.c_str()) == 0)
@@ -2708,6 +2780,8 @@ static void PaintPane(Pane& t, int paneIdx, const D2D1_RECT_F& area, bool active
             else if (v == t.focus && listFocus && !sel) g_cv.StrokeRound(row, 6, Alpha(g_theme.accent, 0.45f), 1);
             float ry = y + rh / 2;
             float fade = (it.attrs & FILE_ATTRIBUTE_HIDDEN) ? 0.55f : 1.0f;
+            bool cmpOn = t.comparing && DualMode();
+            if (cmpOn && it.cmp == CmpSame) fade *= 0.5f;   // the same on both sides: quieter
             D2D1_COLOR_F tc = Alpha(g_theme.text, fade), sc = Alpha(g_theme.subtext, fade);
             for (auto& c : t.cols) {
                 D2D1_RECT_F cell = R(c.left + 10, y, c.right - 10, y + rh);
@@ -2740,6 +2814,28 @@ static void PaintPane(Pane& t, int paneIdx, const D2D1_RECT_F& area, bool active
                                 g_cv.FillRound(pr, 10, Alpha(g_theme.accent, hotPill ? 0.30f : open ? 0.24f : 0.16f));
                                 g_cv.Text(pill, g_fSmall, R(pr.left + 9, pr.top, pr.right - 18, pr.bottom), g_theme.text);
                                 g_cv.Glyph(open ? 0xE70E : 0xE70D, g_fIconSmall, R(pr.right - 19, pr.top, pr.right - 5, pr.bottom), g_theme.accent);
+                            }
+                        }
+                        if (cmpOn && it.cmp > CmpSame) {
+                            // compare: "only here" / "newer" / "older" / "different" after the name
+                            std::wstring pill;
+                            D2D1_COLOR_F pc = g_theme.subtext;
+                            switch (it.cmp) {
+                                case CmpOnlyHere: pill = L"only here"; pc = Rgb(0x30A46C); break;
+                                case CmpNewer: pill = L"newer"; pc = g_theme.accent; break;
+                                case CmpOlder: pill = L"older"; pc = g_theme.subtext; break;
+                                case CmpChanged: pill = L"different"; pc = Rgb(0xF5A524); break;
+                                case CmpFolderDiff: pill = L"contents differ"; pc = Rgb(0xF5A524); break;
+                                default: pill = L"checking\x2026"; pc = Alpha(g_theme.subtext, 0.7f); break;
+                            }
+                            float nameW = MeasureWidth(DisplayName(it), g_fUi);
+                            float pw = MeasureWidth(pill, g_fSmall) + 18;
+                            float px = std::min(nr.left + nameW + 10, nr.right - pw);
+                            if (px > nr.left + 30) {
+                                D2D1_RECT_F pr = R(px, ry - 10, px + pw, ry + 10);
+                                nr.right = std::min(nr.right, px - 4);
+                                g_cv.FillRound(pr, 10, Alpha(pc, 0.16f));
+                                g_cv.Text(pill, g_fSmall, R(pr.left + 9, pr.top, pr.right - 4, pr.bottom), Mix(g_theme.text, pc, 0.55f));
                             }
                         }
                         if (active && g_focus == Focus::Rename && idx == g_renameItem) {
@@ -2887,7 +2983,13 @@ static void PaintStatus() {
     } else {
         size_t total = t.view.size();
         left = WithCommas(total) + (t.searchActive ? (total == 1 ? L" result" : L" results") : (total == 1 ? L" item" : L" items"));
-        if (t.searchActive) {
+        if (t.dupes && t.searchActive) {
+            if (t.searchRunning) left = (t.dupesPhase.empty() ? std::wstring(L"Looking at files") : t.dupesPhase) + L"\x2026   ·   " +
+                                        WithCommas(t.searchScanned) + L" files";
+            else left = WithCommas(total) + L" files in " + WithCommas(t.dupesGroups) + (t.dupesGroups == 1 ? L" set" : L" sets") +
+                        L"   ·   " + FormatSize(t.dupesWasted) + L" could be freed   ·   Tools \x25BE selects the extra copies";
+            if (t.searchCapped) left += L"   ·   first " + WithCommas(kDupesMaxResults) + L" shown";
+        } else if (t.searchActive) {
             if (t.searchRunning) left += L"   ·   searching" + (t.searchScanned ? L" (" + WithCommas(t.searchScanned) + L" folders)" : std::wstring()) + L"…";
             else if (t.searchCapped && t.searchEverything && t.searchTotal) left += L"   ·   first " + WithCommas(total) + L" of " + WithCommas(t.searchTotal);
             else if (t.searchCapped) left += L"   ·   stopped at " + WithCommas(kSearchMaxResults) + L" — be more specific";
@@ -2906,6 +3008,26 @@ static void PaintStatus() {
             if (bytes || !anyDir) left += L"  (" + FormatSize(bytes) + L")";
         }
         if (!t.archive.empty()) left += L"   ·   inside " + PathLeaf(t.archive) + L" (read-only)";
+        if (t.comparing && DualMode()) {
+            size_t only = 0, newer = 0, older = 0, diff = 0, checking = 0;
+            for (auto& it : t.items)
+                switch (it.cmp) {
+                    case CmpOnlyHere: ++only; break;
+                    case CmpNewer: ++newer; break;
+                    case CmpOlder: ++older; break;
+                    case CmpChanged: case CmpFolderDiff: ++diff; break;
+                    case CmpChecking: ++checking; break;
+                    default: break;
+                }
+            std::wstring c;
+            auto add = [&](size_t n, const wchar_t* what) { if (n) c += (c.empty() ? L"" : L", ") + WithCommas(n) + what; };
+            add(only, L" only here");
+            add(newer, L" newer");
+            add(older, L" older");
+            add(diff, L" different");
+            add(checking, L" checking");
+            left += L"   ·   " + (c.empty() ? std::wstring(CompareReady(TB()) ? L"same as the other side" : L"open a folder on each side to compare") : c);
+        }
         size_t hiddenCount = 0;
         if (!g_config.showHidden) for (auto& it : t.items) if (ItemHidden(it)) ++hiddenCount;
         if (hiddenCount) left += L"   ·   " + WithCommas(hiddenCount) + L" hidden (Ctrl+H)";
@@ -2928,7 +3050,8 @@ static void PaintStatus() {
         float frac = -1;
         if (cur) {
             q = cur->state == JobState::Scanning ? L"Preparing transfer…" : cur->state == JobState::Paused ? L"Paused" :
-                (cur->kind == JobKind::Copy ? L"Copying " : L"Moving ") + WithCommas(cur->doneFiles) + L" of " + WithCommas(cur->totalFiles);
+                std::wstring(cur->kind == JobKind::Copy ? L"Copying " : cur->kind == JobKind::Move ? L"Moving " :
+                             cur->kind == JobKind::Zip ? L"Zipping " : L"Extracting ") + WithCommas(cur->doneFiles) + L" of " + WithCommas(cur->totalFiles);
             if (cur->state == JobState::Running && cur->bytesPerSec > 0)
                 q += L"   ·   " + FormatSize((uint64_t)cur->bytesPerSec) + L"/s" + (cur->etaSec >= 0 ? L"   ·   " + FormatDuration(cur->etaSec) + L" left" : L"");
             if (pending) q += L"   ·   +" + std::to_wstring(pending) + L" queued";
@@ -3169,7 +3292,7 @@ static void SidebarMenu(ZoneKind k, int idx, POINT pt) {
     switch (cmd) {
         case 1: Navigate(T(), path); break;
         case 2: OpenFolderInNewTab(path, true); break;
-        case 3: OpenTerminal(path); break;
+        case 3: OpenTerminalHere(g_hwnd, path, false); break;
         case 4: CopyPathsToClipboard({path}); break;
         case 10: PinColorMenu(idx, pt); break;
         case 30: case 31: doMoves(cmd); break;
@@ -3284,6 +3407,7 @@ static void AppMenu(POINT pt) {
     AppendMenuW(m, MF_STRING, 40, L"Jump to folder…\tCtrl+G");
     AppendMenuW(m, MF_STRING, 41, L"What changed…\tCtrl+Shift+H");
     AppendMenuW(m, MF_STRING | (T().focusFilter.empty() ? 0 : MF_CHECKED), 42, L"Focus filter…\tCtrl+Shift+F");
+    AppendMenuW(m, MF_STRING, 43, L"Tools (compare, duplicates, zips)…");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)view, L"View");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)look, L"Appearance");
@@ -3298,6 +3422,7 @@ static void AppMenu(POINT pt) {
     MenuIcon(m, 40, 0xE838);   // folder open
     MenuIcon(m, 41, 0xE81C);   // history
     MenuIcon(m, 42, 0xE71C);   // filter
+    MenuIcon(m, 43, 0xE90F);   // repair
     MenuIcon(m, 23, 0xE713);   // settings
     MenuIcon(m, 24, 0xE895);   // sync
     MenuIcon(m, 22, 0xE946);   // info
@@ -3305,9 +3430,9 @@ static void AppMenu(POINT pt) {
         MENUITEMINFOW mi{sizeof(mi)};
         mi.fMask = MIIM_DATA;
         mi.dwItemData = 0xE8A9;   // view (submenus are set by position)
-        SetMenuItemInfoW(m, 9, TRUE, &mi);
-        mi.dwItemData = 0xE790;   // color
         SetMenuItemInfoW(m, 10, TRUE, &mi);
+        mi.dwItemData = 0xE790;   // color
+        SetMenuItemInfoW(m, 11, TRUE, &mi);
     }
     UINT cmd = ThemedMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN, pt.x, pt.y, g_hwnd);
     DestroyMenu(m);
@@ -3334,6 +3459,7 @@ static void AppMenu(POINT pt) {
         case 40: JumpOpen(); break;
         case 41: ChangedMenu(MenuPointBelowSearch()); break;
         case 42: FocusFilterMenu(MenuPointBelowSearch()); break;
+        case 43: ToolsMenu(MenuPointBelowSearch()); break;
         case 32: TogglePreview(); break;
         case 33: g_config.showSidebar = !g_config.showSidebar; ConfigSave(); break;
         case 300: g_config.density = L"compact"; ConfigSave(); break;
@@ -3396,10 +3522,420 @@ static void OverflowMenu(POINT pt) {
     }
 }
 
+// ============================================================ compare folders, zips, duplicates, terminal + actions
+// ---- Compare (dual pane, Ctrl+Shift+D): mark what is only on one side, newer, older or different
+static void ComputeCompare(Tab& tb) {
+    for (auto& p : tb.pane) {
+        p.comparing = tb.compare;
+        for (auto& it : p.items) it.cmp = CmpNone;
+    }
+    if (!tb.compare || !CompareReady(tb)) {
+        CompareCancel(tb.id);
+        for (auto& p : tb.pane) BuildView(p);
+        return;
+    }
+    Pane& a = tb.pane[0];
+    Pane& b = tb.pane[1];
+    std::unordered_map<std::wstring, int> inB;
+    for (int i = 0; i < (int)b.items.size(); ++i) inB[ToLower(b.items[i].name)] = i;
+    std::vector<std::wstring> folders, files;
+    std::vector<uint8_t> matched(b.items.size(), 0);
+    bool contents = g_config.compareContents;
+    for (auto& x : a.items) {
+        auto f = inB.find(ToLower(x.name));
+        if (f == inB.end()) { x.cmp = CmpOnlyHere; continue; }
+        Item& y = b.items[f->second];
+        matched[f->second] = 1;
+        if (x.isDir() && y.isDir()) { x.cmp = y.cmp = CmpChecking; folders.push_back(x.name); continue; }
+        if (x.isDir() != y.isDir()) { x.cmp = y.cmp = CmpChanged; continue; }
+        if (contents && x.size == y.size) { x.cmp = y.cmp = CmpChecking; files.push_back(x.name); continue; }
+        if (x.size == y.size && CompareSameTime(x.modified, y.modified)) { x.cmp = y.cmp = CmpSame; continue; }
+        if (CompareSameTime(x.modified, y.modified)) { x.cmp = y.cmp = CmpChanged; continue; }
+        bool aNewer = CompareFileTime(&x.modified, &y.modified) > 0;
+        x.cmp = aNewer ? CmpNewer : CmpOlder;
+        y.cmp = aNewer ? CmpOlder : CmpNewer;
+    }
+    for (size_t i = 0; i < b.items.size(); ++i) if (!matched[i]) b.items[i].cmp = CmpOnlyHere;
+    tb.cmpGen = g_nextGen++;
+    if (!folders.empty() || !files.empty()) CompareCheckAsync(g_hwnd, tb.id, tb.cmpGen, a.path, b.path, folders, files, contents);
+    else CompareCancel(tb.id);
+    for (auto& p : tb.pane) BuildView(p);
+}
+
+static void OnCompare(CompareCheck* c) {
+    for (auto& tb : g_tabs) {
+        if (tb.id != c->tab || tb.cmpGen != c->gen || !tb.compare) continue;
+        Item* x = nullptr;
+        Item* y = nullptr;
+        for (auto& it : tb.pane[0].items) if (_wcsicmp(it.name.c_str(), c->name.c_str()) == 0) { x = &it; break; }
+        for (auto& it : tb.pane[1].items) if (_wcsicmp(it.name.c_str(), c->name.c_str()) == 0) { y = &it; break; }
+        if (!x || !y) break;
+        if (c->same) x->cmp = y->cmp = CmpSame;
+        else if (c->folder) x->cmp = y->cmp = CmpFolderDiff;
+        else if (CompareSameTime(x->modified, y->modified)) x->cmp = y->cmp = CmpChanged;
+        else {
+            bool aNewer = CompareFileTime(&x->modified, &y->modified) > 0;
+            x->cmp = aNewer ? CmpNewer : CmpOlder;
+            y->cmp = aNewer ? CmpOlder : CmpNewer;
+        }
+        if (g_config.compareOnlyDiffs && c->same) for (auto& p : tb.pane) BuildView(p);
+        break;
+    }
+    delete c;
+    Redraw();
+}
+
+static void ToggleCompare() {
+    Tab& tb = TB();
+    if (!tb.compare) {
+        if (!DualMode()) { SetStatus(L"Compare works on the two panes: switch to dual pane first (Ctrl+\\)"); return; }
+        if (!PlainFolder(tb.pane[0]) || !PlainFolder(tb.pane[1])) { SetStatus(L"Open a folder on each side first, then compare them"); return; }
+        if (_wcsicmp(tb.pane[0].path.c_str(), tb.pane[1].path.c_str()) == 0) { SetStatus(L"Both panes show the same folder: open another one on one side"); return; }
+    }
+    tb.compare = !tb.compare;
+    ComputeCompare(tb);
+    SetStatus(tb.compare ? L"Comparing the two folders   ·   Tools \x25BE copies the differences across   ·   Ctrl+Shift+D stops"
+                         : L"Stopped comparing");
+}
+
+static void SetCompareOption(bool contents, bool value) {
+    (contents ? g_config.compareContents : g_config.compareOnlyDiffs) = value;
+    ConfigSave();
+    for (auto& tb : g_tabs) if (tb.compare) ComputeCompare(tb);
+    Redraw();
+}
+
+// Copy what is only here and what is newer here to the other side (the active pane is the source)
+static void CopyDifferences() {
+    Tab& tb = TB();
+    if (!tb.compare || !CompareReady(tb)) { SetStatus(L"Compare the two folders first (Ctrl+Shift+D)"); return; }
+    Pane& a = T();
+    Pane& o = OtherPane();
+    bool anySel = SelectedCount(a) > 0;
+    std::vector<std::pair<std::wstring, std::wstring>> pairs;
+    size_t added = 0, updated = 0, skipped = 0;
+    uint64_t bytes = 0;
+    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    for (int i = 0; i < (int)a.items.size(); ++i) {
+        const Item& it = a.items[i];
+        if (anySel && !a.sel[i]) continue;
+        std::wstring from = PathJoin(a.path, it.name), to = PathJoin(o.path, it.name);
+        switch (it.cmp) {
+            case CmpOnlyHere:
+                pairs.push_back({from, to});
+                ++added;
+                if (!it.isDir()) bytes += it.size;
+                else { FolderSize fs; if (SizesGet(from, fs)) bytes += fs.bytes; }
+                break;
+            case CmpNewer:
+                pairs.push_back({from, to});
+                ++updated;
+                bytes += it.size;
+                break;
+            case CmpChanged: ++skipped; break;
+            case CmpFolderDiff:
+            case CmpChecking:
+                if (it.isDir()) SyncPlan(from, to, pairs, added, updated, skipped, bytes);
+                break;   // a file whose contents are still being compared waits for the answer
+                break;
+            default: break;
+        }
+    }
+    SetCursor(old);
+    if (pairs.empty()) {
+        SetStatus(skipped ? L"Nothing newer to copy (" + WithCommas(skipped) + L" different with the same date are left alone)"
+                          : L"Nothing to copy: " + PaneTitle(o) + L" already has everything that's here");
+        return;
+    }
+    std::wstring what;
+    if (added) what = WithCommas(added) + L" new";
+    if (updated) what += (what.empty() ? L"" : L" and ") + WithCommas(updated) + L" newer";
+    std::wstring body = FormatSize(bytes) + L" from " + PaneTitle(a) + (anySel ? L" (only what's selected)." : L".");
+    if (updated) body += L"\nThe older copies in " + PaneTitle(o) + L" go to the Recycle Bin first, so Ctrl+Z puts everything back. "
+                         L"On drives without a Recycle Bin, Strata asks before replacing.";
+    if (skipped) body += L"\n" + WithCommas(skipped) + (skipped == 1 ? L" item has" : L" items have") +
+                         L" the same date on both sides but different contents, so " + (skipped == 1 ? L"it stays" : L"they stay") + L" as it is.";
+    if (!ConfirmDialog(g_hwnd, L"Copy " + what + (added + updated == 1 ? L" item" : L" items") + L" to " + PaneTitle(o) + L"?", body, L"Copy",
+                       false, DlgSpec::Question))
+        return;
+    QueueAddSync(pairs, o.path, L"Copying differences to " + PaneTitle(o));
+    g_queueOpen = true;
+    g_queueOpenedAt = GetTickCount();
+    g_queueTouched = false;
+    Redraw();
+}
+
+static void SelectDifferences() {
+    Pane& t = T();
+    if (!TB().compare) { SetStatus(L"Compare the two folders first (Ctrl+Shift+D)"); return; }
+    std::fill(t.sel.begin(), t.sel.end(), 0);
+    int n = 0;
+    for (int v = 0; v < (int)t.view.size(); ++v)
+        if (t.items[t.view[v]].cmp > CmpSame) { t.sel[t.view[v]] = 1; if (!n) t.focus = v; ++n; }
+    SetStatus(n ? L"Selected " + WithCommas(n) + L" different " + (n == 1 ? L"item" : L"items") : L"Nothing here differs from the other side");
+}
+
+// ---- Zips: Add to zip (Ctrl+Shift+A) and Extract all (Ctrl+Shift+X)
+static std::vector<std::wstring> SelectionOrFocus(const Pane& t) {
+    auto paths = SelectedPaths(t);
+    if (paths.empty() && t.focus >= 0 && t.focus < (int)t.view.size()) paths.push_back(ItemPath(t, t.items[t.view[t.focus]]));
+    return paths;
+}
+
+static void MakeZip() {
+    Pane& t = T();
+    if (!PlainFolder(t)) { SetStatus(L"Open the folder that holds the files, then make the zip there"); return; }
+    auto paths = SelectionOrFocus(t);
+    if (paths.empty()) { SetStatus(L"Select the files and folders to put in the zip"); return; }
+    std::wstring base = PathLeaf(t.path);
+    if (paths.size() == 1) {
+        base = PathLeaf(paths[0]);
+        size_t dot = base.find_last_of(L'.');
+        if (!IsDirectory(paths[0]) && dot != std::wstring::npos && dot > 0) base = base.substr(0, dot);
+    }
+    if (base.size() == 3 && base[1] == L':') base = L"Archive";
+    while (!base.empty() && (base.back() == L'\\' || base.back() == L':')) base.pop_back();
+    std::wstring name = UniqueName(t.path, base, L".zip");
+    std::wstring what = paths.size() == 1 ? L"\"" + PathLeaf(paths[0]) + L"\"" : WithCommas(paths.size()) + L" items";
+    if (!TextDialog(g_hwnd, L"Add to zip", L"Puts " + what + L" in a new zip in " + PaneTitle(t) + L".", name, L"Make zip")) return;
+    while (!name.empty() && name.back() == L' ') name.pop_back();
+    if (name.empty()) return;
+    if (name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos) { SetStatus(L"A file name can't contain \\ / : * ? \" < > |"); return; }
+    if (name.size() < 4 || _wcsicmp(name.c_str() + name.size() - 4, L".zip") != 0) name += L".zip";
+    std::wstring zip = PathJoin(t.path, name);
+    for (auto& p : paths)
+        if (_wcsicmp(p.c_str(), zip.c_str()) == 0) { SetStatus(L"The zip can't contain itself: pick another name"); return; }
+    if (GetFileAttributesW(zip.c_str()) != INVALID_FILE_ATTRIBUTES &&
+        !ConfirmDialog(g_hwnd, L"\"" + name + L"\" already exists", L"Strata will make a new zip next to it with a number added, and leave the old one as it is.",
+                       L"Make zip", false, DlgSpec::Question))
+        return;
+    QueueAddZip(paths, zip);
+    g_queueOpen = true;
+    g_queueOpenedAt = GetTickCount();
+    g_queueTouched = false;
+    Redraw();
+}
+
+static void ExtractAll(bool toOtherPane) {
+    Pane& t = T();
+    if (!ArchiveOf(t.path).empty()) { SetStatus(L"Go back out of the archive, then use Extract all on the archive file"); return; }
+    std::wstring dest;
+    if (toOtherPane) {
+        Pane& o = OtherPane();
+        if (!DualMode() || !PlainFolder(o)) { SetStatus(L"Open a folder in the other pane first"); return; }
+        dest = o.path;
+    }
+    std::vector<std::wstring> arcs;
+    for (auto& p : SelectionOrFocus(t)) if (!IsDirectory(p) && IsArchiveFile(p)) arcs.push_back(p);
+    if (arcs.empty()) { SetStatus(L"Select a .zip, .7z, .rar or .tar file to extract"); return; }
+    for (auto& a : arcs) QueueAddExtract(a, dest.empty() ? PathParent(a) : dest);
+    g_queueOpen = true;
+    g_queueOpenedAt = GetTickCount();
+    g_queueTouched = false;
+    Redraw();
+}
+
+// ---- Duplicates (Ctrl+Shift+U): every set of identical files under this folder
+static void StartDupes(Pane& t) {
+    if (t.path.empty() || !ArchiveOf(t.path).empty() || !t.tagFilter.empty()) {
+        SetStatus(L"Open a folder or drive first: Find duplicates looks through it and its subfolders");
+        return;
+    }
+    KillTimer(g_hwnd, TIMER_SEARCH);
+    t.gen = g_nextGen++;
+    t.searchActive = t.searchRunning = true;
+    t.searchEverything = t.searchCapped = t.searchIndex = false;
+    t.searchQuery.clear();
+    t.changedLabel.clear();
+    t.dupes = true;
+    t.dupesPhase.clear();
+    t.dupesHashed = t.dupesHashTotal = t.dupesWasted = 0;
+    t.dupesGroups = 0;
+    t.searchTotal = 0;
+    t.searchScanned = 0;
+    t.filter.SetText(L"");
+    t.items.clear();
+    t.types.clear();
+    t.view.clear();
+    t.sel.clear();
+    t.focus = t.anchor = -1;
+    t.scroll = t.scrollTarget = 0;
+    t.error = 0;
+    t.loading = false;
+    t.loaded = true;
+    if (t.viewMode == ViewSpace) t.viewMode = ViewList;
+    DupesAsync(g_hwnd, t.id, t.gen, t.path);
+    WatchActive();
+    Redraw();
+}
+
+static void OnDupes(DupesBatch* b) {
+    for (auto& tb_ : g_tabs) for (auto& t : tb_.pane) {
+        if (t.id != b->tab || t.gen != b->gen || !t.dupes || !t.searchActive) continue;
+        t.dupesPhase = b->phase;
+        t.searchScanned = b->scanned;
+        t.dupesHashed = b->hashedBytes;
+        t.dupesHashTotal = b->hashTotal;
+        if (b->done) {
+            t.items = std::move(b->items);
+            t.types = std::move(b->typeNames);
+            t.sel.assign(t.items.size(), 0);
+            t.searchRunning = false;
+            t.searchCapped = b->capped;
+            t.dupesGroups = b->groups;
+            t.dupesWasted = b->wasted;
+            BuildView(t);
+            if (t.focus < 0 && !t.view.empty()) t.focus = 0;
+            ClampScroll(t);
+            if (&t == &T() && !t.items.empty())
+                SetStatus(L"Found " + WithCommas(b->groups) + (b->groups == 1 ? L" set" : L" sets") + L" of duplicates   ·   " +
+                          FormatSize(b->wasted) + L" could be freed");
+        }
+        break;
+    }
+    delete b;
+    Redraw();
+}
+
+// After deletes: sets that are down to one file are no longer duplicates
+static void DupesPrune(Pane& t) {
+    std::map<uint32_t, std::vector<int>> sets;
+    for (int i = 0; i < (int)t.items.size(); ++i) sets[t.items[i].group].push_back(i);
+    std::vector<Item> keep;
+    uint64_t wasted = 0;
+    size_t groups = 0;
+    for (auto& s : sets) {
+        if (s.second.size() < 2) continue;
+        ++groups;
+        wasted += t.items[s.second[0]].size * (s.second.size() - 1);
+        for (int i : s.second) keep.push_back(std::move(t.items[i]));
+    }
+    t.items = std::move(keep);
+    t.dupesGroups = groups;
+    t.dupesWasted = wasted;
+}
+
+// Select every copy but one in each set (the newest or the oldest stays)
+static void SelectExtraCopies(bool keepNewest) {
+    Pane& t = T();
+    if (!t.dupes || t.searchRunning) { SetStatus(L"Find duplicates first (Ctrl+Shift+U)"); return; }
+    std::map<uint32_t, int> keep;
+    for (int v : t.view) {
+        auto k = keep.find(t.items[v].group);
+        if (k == keep.end()) { keep[t.items[v].group] = v; continue; }
+        int c = CompareFileTime(&t.items[v].modified, &t.items[k->second].modified);
+        if (keepNewest ? c > 0 : c < 0) k->second = v;
+    }
+    std::fill(t.sel.begin(), t.sel.end(), 0);
+    size_t n = 0;
+    uint64_t bytes = 0;
+    for (int v : t.view)
+        if (keep[t.items[v].group] != v) { t.sel[v] = 1; ++n; bytes += t.items[v].size; }
+    SetStatus(n ? L"Selected " + WithCommas(n) + L" extra " + (n == 1 ? L"copy" : L"copies") + L" (" + FormatSize(bytes) +
+                  L")   ·   Delete sends them to the Recycle Bin"
+                : L"No extra copies to select");
+}
+
+// ---- Terminal (Ctrl+`) and the user's own actions (Ctrl+Alt+1…9)
+static std::wstring ActionFolder(const Pane& t) {
+    if (PlainFolder(t)) return t.path;
+    if (t.focus >= 0 && t.focus < (int)t.view.size()) {
+        const Item& it = t.items[t.view[t.focus]];
+        if (!it.path.empty()) return it.isDir() && t.archive.empty() ? it.path : PathParent(it.path);
+    }
+    return t.archive.empty() && ArchiveOf(t.path).empty() ? t.path : L"";
+}
+
+static void TerminalHere(bool admin) {
+    std::wstring folder = ActionFolder(T());
+    if (folder.empty()) { SetStatus(L"Open a folder first, then the terminal starts there"); return; }
+    OpenTerminalHere(g_hwnd, folder, admin);
+}
+
+static void RunAction(int i) {
+    if (i < 0 || i >= (int)g_config.actions.size()) { SetStatus(L"No action " + std::to_wstring(i + 1) + L" yet: add one in Settings \x25B8 Actions"); return; }
+    Pane& t = T();
+    std::wstring folder = ActionFolder(t);
+    std::vector<std::wstring> paths;
+    if (t.archive.empty() && ArchiveOf(t.path).empty()) paths = SelectionOrFocus(t);
+    if (DriveView(t)) paths.clear();
+    if (folder.empty() && paths.empty()) { SetStatus(L"Open a folder or select something first"); return; }
+    std::wstring err;
+    const CustomAction& a = g_config.actions[i];
+    if (RunCustomAction(g_hwnd, a, folder, paths, &err)) SetStatus(L"Started " + a.name);
+    else SetStatus(L"Couldn't start " + a.name + (err.empty() ? L"" : L": " + err));
+}
+
+// The Tools menu on the command bar
+static void ToolsMenu(POINT pt) {
+    Pane& t = T();
+    Tab& tb = TB();
+    bool dupes = t.dupes && t.searchActive && !t.searchRunning;
+    bool anyArchive = false;
+    for (auto& p : SelectionOrFocus(t)) anyArchive |= !IsDirectory(p) && IsArchiveFile(p);
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | (tb.compare ? MF_CHECKED : 0) | (DualMode() || tb.compare ? 0 : MF_GRAYED), 1, L"Compare the two panes\tCtrl+Shift+D");
+    AppendMenuW(m, MF_STRING | (tb.compare ? 0 : MF_GRAYED), 2, L"Copy new and newer to the other side");
+    AppendMenuW(m, MF_STRING | (tb.compare ? 0 : MF_GRAYED), 3, L"Select differences");
+    AppendMenuW(m, MF_STRING | (g_config.compareOnlyDiffs ? MF_CHECKED : 0), 4, L"Show only differences");
+    AppendMenuW(m, MF_STRING | (g_config.compareContents ? MF_CHECKED : 0), 5, L"Compare contents too (slower)");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (t.path.empty() || !ArchiveOf(t.path).empty() || !t.tagFilter.empty() ? MF_GRAYED : 0), 10,
+                (L"Find duplicates in " + (t.path.empty() ? std::wstring(L"this folder") : t.path.size() == 3 ? t.path : PathLeaf(t.path)) +
+                 L"\tCtrl+Shift+U").c_str());
+    AppendMenuW(m, MF_STRING | (dupes ? 0 : MF_GRAYED), 11, L"Select extra copies (keep the newest)");
+    AppendMenuW(m, MF_STRING | (dupes ? 0 : MF_GRAYED), 12, L"Select extra copies (keep the oldest)");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (PlainFolder(t) && SelectedCount(t) + (t.focus >= 0 ? 1 : 0) > 0 ? 0 : MF_GRAYED), 20, L"Add to zip\tCtrl+Shift+A");
+    AppendMenuW(m, MF_STRING | (anyArchive && ArchiveOf(t.path).empty() ? 0 : MF_GRAYED), 21, L"Extract all\tCtrl+Shift+X");
+    if (DualMode()) AppendMenuW(m, MF_STRING | (anyArchive && ArchiveOf(t.path).empty() && PlainFolder(OtherPane()) ? 0 : MF_GRAYED), 22, L"Extract to other pane");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    bool folder = !ActionFolder(t).empty();
+    AppendMenuW(m, MF_STRING | (folder ? 0 : MF_GRAYED), 30, L"Open terminal here\tCtrl+`");
+    AppendMenuW(m, MF_STRING | (folder ? 0 : MF_GRAYED), 31, L"Open terminal here as administrator");
+    for (int i = 0; i < (int)g_config.actions.size() && i < 50; ++i) {
+        if (i == 0) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        std::wstring label = g_config.actions[i].name.empty() ? L"Action " + std::to_wstring(i + 1) : g_config.actions[i].name;
+        if (i < 9) label += L"\tCtrl+Alt+" + std::to_wstring(i + 1);
+        AppendMenuW(m, MF_STRING, 100 + i, label.c_str());
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 40, g_config.actions.empty() ? L"Add your own actions\x2026" : L"Edit actions\x2026");
+    MenuIcon(m, 1, 0xE8AB);
+    MenuIcon(m, 2, 0xE8C8);
+    MenuIcon(m, 10, 0xE721);
+    MenuIcon(m, 20, 0xF012);
+    MenuIcon(m, 21, 0xE8B7);
+    MenuIcon(m, 30, 0xE756);
+    MenuIcon(m, 31, 0xE7EF);
+    MenuIcon(m, 40, 0xE713);
+    UINT c = ThemedMenu(m, TPM_RETURNCMD | TPM_LEFTBUTTON, pt.x, pt.y, g_hwnd);
+    DestroyMenu(m);
+    switch (c) {
+        case 1: ToggleCompare(); break;
+        case 2: CopyDifferences(); break;
+        case 3: SelectDifferences(); break;
+        case 4: SetCompareOption(false, !g_config.compareOnlyDiffs); break;
+        case 5: SetCompareOption(true, !g_config.compareContents); break;
+        case 10: StartDupes(t); break;
+        case 11: SelectExtraCopies(true); break;
+        case 12: SelectExtraCopies(false); break;
+        case 20: MakeZip(); break;
+        case 21: ExtractAll(false); break;
+        case 22: ExtractAll(true); break;
+        case 30: TerminalHere(false); break;
+        case 31: TerminalHere(true); break;
+        case 40: OpenSettings(PageTools); break;
+        default: if (c >= 100 && c < 150) RunAction((int)c - 100); break;
+    }
+    Redraw();
+}
+
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
 enum ItemCmd { IC_OpenLocation = 20, IC_OtherPane = 21, IC_CalcSize = 22, IC_SaveSearch = 23, IC_CopyToOther = 24, IC_MoveToOther = 25,
                IC_Extract = 26, IC_TagNone = 40, IC_TagFirst = 41, IC_OpenTab = 1, IC_Pin, IC_CopyPath, IC_Terminal, IC_NewFolder, IC_NewText, IC_Paste, IC_Refresh, IC_Props,
-               IC_SelectAll, IC_OpenWith, IC_Space = 27, IC_Changed = 28, IC_FocusMenu = 29 };
+               IC_SelectAll, IC_OpenWith, IC_Space = 27, IC_Changed = 28, IC_FocusMenu = 29, IC_TerminalAdmin = 30, IC_Zip = 31,
+               IC_ExtractOther = 32, IC_Dupes = 33, IC_Compare = 34, IC_CopyDiffs = 35, IC_ActionFirst = 300 };
 }  // namespace
 
 static void ListContextMenu(POINT screenPt, bool onItem) {
@@ -3425,13 +3961,27 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
             if (DualMode()) extra.push_back({IC_OtherPane, L"Open in other pane"});
             if (!inArchive) {
                 extra.push_back({IC_Pin, IsPinned(paths[0]) ? L"Unpin from sidebar" : L"Pin to sidebar"});
-                extra.push_back({IC_Terminal, L"Open terminal here"});
+                extra.push_back({IC_Terminal, L"Open terminal here\tCtrl+`"});
+                extra.push_back({IC_TerminalAdmin, L"Open terminal here as administrator"});
+                extra.push_back({IC_Dupes, L"Find duplicates inside"});
                 if (SizesAllowed(paths[0])) extra.push_back({IC_CalcSize, L"Calculate size"});
                 if (SizesAllowed(paths[0])) extra.push_back({IC_Space, L"Show what's using space"});
                 extra.push_back({IC_Changed, L"What changed inside…"});
             }
         }
-        if (paths.size() == 1 && !singleDir && IsArchiveFile(paths[0])) extra.push_back({IC_Extract, L"Extract here"});
+        bool anyArchive = false;
+        for (auto& p : paths) anyArchive |= !IsDirectory(p) && IsArchiveFile(p);
+        if (anyArchive && !inArchive) {
+            extra.push_back({IC_Extract, L"Extract all\tCtrl+Shift+X"});
+            if (DualMode() && PlainFolder(OtherPane())) extra.push_back({IC_ExtractOther, L"Extract to other pane"});
+        }
+        if (!inArchive && PlainFolder(t)) extra.push_back({IC_Zip, L"Add to zip\tCtrl+Shift+A"});
+        if (TB().compare && t.comparing) extra.push_back({IC_CopyDiffs, L"Copy new and newer to the other side"});
+        if (!inArchive && !DriveView(t) && !g_config.actions.empty()) extra.push_back({0, L""});
+        if (!inArchive && !DriveView(t))
+            for (int i = 0; i < (int)g_config.actions.size() && i < 50; ++i)
+                extra.push_back({IC_ActionFirst + i, (g_config.actions[i].name.empty() ? L"Action " + std::to_wstring(i + 1) : g_config.actions[i].name) +
+                                                     (i < 9 ? L"\tCtrl+Alt+" + std::to_wstring(i + 1) : L"")});
         if (DualMode() && !OtherPane().path.empty() && !OtherPane().searchActive && OtherPane().tagFilter.empty()) {
             extra.push_back({IC_CopyToOther, L"Copy to other pane\tF5"});
             if (!inArchive) extra.push_back({IC_MoveToOther, L"Move to other pane\tF6"});
@@ -3463,7 +4013,7 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
             case IC_OpenLocation: Navigate(T(), PathParent(paths[0]), true, PathLeaf(paths[0])); break;
             case IC_OpenTab: OpenFolderInNewTab(paths[0], true); break;
             case IC_Pin: TogglePin(paths[0]); break;
-            case IC_Terminal: OpenTerminal(paths[0]); break;
+            case IC_Terminal: OpenTerminalHere(g_hwnd, paths[0], false); break;
             case IC_CopyPath: CopyPathsToClipboard(paths); break;
             case IC_OtherPane: Navigate(OtherPane(), paths[0]); WatchActive(); break;
             case IC_CalcSize: SizesRequest({paths[0]}, true); SetStatus(L"Calculating the size of " + PathLeaf(paths[0]) + L"…"); break;
@@ -3471,20 +4021,14 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
             case IC_Changed: Navigate(T(), paths[0]); ChangedMenu(screenPt); break;
             case IC_CopyToOther: TransferToOtherPane(JobKind::Copy); break;
             case IC_MoveToOther: TransferToOtherPane(JobKind::Move); break;
-            case IC_Extract: {
-                // copy everything out of the archive into a folder named after it
-                std::wstring arc = paths[0], leaf = PathLeaf(arc);
-                size_t dot = leaf.find_last_of(L'.');
-                std::wstring folder = PathJoin(PathParent(arc), UniqueName(PathParent(arc), dot == std::wstring::npos ? leaf : leaf.substr(0, dot), L""));
-                if (CreateDirectoryW(folder.c_str(), nullptr)) {
-                    std::vector<std::wstring> inner;
-                    for (auto& n : ListArchiveNames(arc)) inner.push_back(PathJoin(arc, n));
-                    ShellCopyOut(g_hwnd, inner, folder);
-                    SetStatus(L"Extracting " + leaf + L"…");
-                }
-                break;
-            }
+            case IC_Extract: ExtractAll(false); break;
+            case IC_ExtractOther: ExtractAll(true); break;
+            case IC_Zip: MakeZip(); break;
+            case IC_CopyDiffs: CopyDifferences(); break;
+            case IC_TerminalAdmin: OpenTerminalHere(g_hwnd, paths[0], true); break;
+            case IC_Dupes: Navigate(T(), paths[0]); StartDupes(T()); break;
             default:
+                if (result >= IC_ActionFirst && result < IC_ActionFirst + (int)g_config.actions.size()) { RunAction(result - IC_ActionFirst); break; }
                 if (result == IC_TagNone) { for (auto& p2 : paths) TagSet(p2, L""); }
                 else if (result >= IC_TagFirst && result < IC_TagFirst + (int)g_config.tags.size()) {
                     for (auto& p2 : paths) TagSet(p2, g_config.tags[result - IC_TagFirst].id);
@@ -3507,7 +4051,16 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
     AppendMenuW(m, MF_STRING, IC_Refresh, L"Refresh\tF5");
     AppendMenuW(m, MF_STRING | (t.view.empty() ? MF_GRAYED : 0), IC_SelectAll, L"Select all\tCtrl+A");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_Terminal, L"Open terminal here");
+    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_Terminal, L"Open terminal here\tCtrl+`");
+    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_TerminalAdmin, L"Open terminal here as administrator");
+    for (int i = 0; real && i < (int)g_config.actions.size() && i < 50; ++i)
+        AppendMenuW(m, MF_STRING, IC_ActionFirst + i, ((g_config.actions[i].name.empty() ? L"Action " + std::to_wstring(i + 1) : g_config.actions[i].name) +
+                                                        (i < 9 ? L"\tCtrl+Alt+" + std::to_wstring(i + 1) : L"")).c_str());
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    if (DualMode()) AppendMenuW(m, MF_STRING | (TB().compare ? MF_CHECKED : 0), IC_Compare, L"Compare the two panes\tCtrl+Shift+D");
+    if (TB().compare && t.comparing) AppendMenuW(m, MF_STRING, IC_CopyDiffs, L"Copy new and newer to the other side");
+    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_Dupes, L"Find duplicates here\tCtrl+Shift+U");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_CopyPath, L"Copy folder path");
     AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_Pin, real && IsPinned(t.path) ? L"Unpin from sidebar" : L"Pin to sidebar");
     if (t.searchActive) AppendMenuW(m, MF_STRING, IC_SaveSearch, L"Save search to sidebar…");
@@ -3530,6 +4083,9 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
     MenuIcon(m, IC_Refresh, 0xE72C);
     MenuIcon(m, IC_SelectAll, 0xE8B3);
     MenuIcon(m, IC_Terminal, 0xE756);
+    MenuIcon(m, IC_TerminalAdmin, 0xE7EF);
+    MenuIcon(m, IC_Compare, 0xE8AB);
+    MenuIcon(m, IC_Dupes, 0xE721);
     MenuIcon(m, IC_CopyPath, 0xE8C8);
     MenuIcon(m, IC_Pin, 0xE718);
     MenuIcon(m, IC_Changed, 0xE81C);
@@ -3543,7 +4099,11 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
         case IC_Paste: DoPaste(t.path); break;
         case IC_Refresh: Load(t, true); break;
         case IC_SelectAll: for (int v : t.view) t.sel[v] = 1; break;
-        case IC_Terminal: OpenTerminal(t.path); break;
+        case IC_Terminal: OpenTerminalHere(g_hwnd, t.path, false); break;
+        case IC_TerminalAdmin: OpenTerminalHere(g_hwnd, t.path, true); break;
+        case IC_Compare: ToggleCompare(); break;
+        case IC_CopyDiffs: CopyDifferences(); break;
+        case IC_Dupes: StartDupes(t); break;
         case IC_CopyPath: CopyPathsToClipboard({t.path}); break;
         case IC_Pin: TogglePin(t.path); break;
         case IC_Props: ShowProperties(g_hwnd, {t.path}); break;
@@ -3551,6 +4111,9 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
         case IC_Changed: ChangedMenu(screenPt); break;
         case IC_Space: ToggleSpace(); break;
         case IC_FocusMenu: FocusFilterMenu(screenPt); break;
+        default:
+            if (cmd >= IC_ActionFirst && cmd < IC_ActionFirst + (UINT)g_config.actions.size()) RunAction((int)cmd - IC_ActionFirst);
+            break;
         case IC_CalcSize: {
             std::vector<std::wstring> dirs;
             for (int v : t.view) if (t.items[v].isDir()) dirs.push_back(ItemPath(t, t.items[v]));
@@ -3894,6 +4457,11 @@ static bool GlobalShortcut(UINT vk, bool ctrl, bool shift, bool alt) {
             case VK_OEM_5: ToggleDual(); return true;          // Ctrl+backslash
             case VK_OEM_COMMA: OpenSettings(-1); return true;  // Ctrl+,
             case 'J': g_queueOpen = !g_queueOpen; g_queueTouched = true; Redraw(); return true;
+            case 'D': if (shift) { ToggleCompare(); return true; } break;
+            case 'U': if (shift) { StartDupes(t); return true; } break;
+            case 'A': if (shift) { MakeZip(); return true; } break;
+            case 'X': if (shift) { ExtractAll(false); return true; } break;
+            case VK_OEM_3: TerminalHere(shift); return true;   // Ctrl+` (Ctrl+Shift+` as administrator)
             default: break;
         }
         if (vk >= '1' && vk <= '9') {
@@ -4053,6 +4621,7 @@ static void OnKeyDown(UINT vk) {
             default: break;
         }
     }
+    if (ctrl && alt && !shift && vk >= '1' && vk <= '9') { RunAction((int)(vk - '1')); return; }   // the user's own actions
     if (shift && vk == VK_F10) { OnKeyDown(VK_APPS); return; }
 }
 
@@ -4674,6 +5243,7 @@ static void OnListing(Listing* L) {
             if (&t == &T()) SizesCancelPending();
             SizesRequest(dirs);
         }
+        if (tb_.compare) ComputeCompare(tb_);
         if (&t == &T()) {
             if (t.path.empty() || !g_folderGit.folder.empty()) g_folderGit = GitResult();
             if (!t.path.empty() && t.archive.empty()) GitInfoAsync(g_hwnd, 0, t.path);
@@ -4766,6 +5336,7 @@ static void OnOpDone(OpResult* r) {
             std::vector<Item> keep;
             for (auto& it : pn.items) if (!gone.count(ToLower(it.path))) keep.push_back(std::move(it));
             pn.items = std::move(keep);
+            if (pn.dupes) DupesPrune(pn);
             pn.sel.assign(pn.items.size(), 0);
             BuildView(pn);
         }
@@ -4781,12 +5352,17 @@ static void OnJobDone(JobResult* r) {
         PushUndo({UndoRec::Move, r->moved, {}});
         for (auto& m : r->moved) { TagsPathMoved(m.first, m.second); SizesInvalidate(PathParent(m.first)); }
     }
-    if (r->kind == JobKind::Copy && !r->created.empty()) PushUndo({UndoRec::Copy, {}, r->created});
+    if (r->kind != JobKind::Move && (!r->created.empty() || !r->replaced.empty())) PushUndo({UndoRec::Copy, {}, r->created, r->replaced});
     SizesInvalidate(r->dest);
     std::wstring msg;
-    if (r->cancelled) msg = L"Transfer cancelled";
+    bool packing = r->kind == JobKind::Zip || r->kind == JobKind::Extract;
+    if (r->cancelled) msg = r->kind == JobKind::Zip ? L"Zip cancelled" : r->kind == JobKind::Extract ? L"Extract cancelled" : L"Transfer cancelled";
     else if (r->errors) msg = L"Finished with " + std::to_wstring(r->errors) + (r->errors == 1 ? L" problem" : L" problems") +
                               (r->skipped ? L" (" + std::to_wstring(r->skipped) + L" skipped)" : L"");
+    else if (packing && !r->created.empty())
+        msg = (r->kind == JobKind::Zip ? L"Made " : L"Extracted to ") + PathLeaf(r->created[0]) + L"   ·   Ctrl+Z to undo";
+    else if (!r->replaced.empty())
+        msg = L"Copied " + std::to_wstring(r->created.size()) + L" new and " + std::to_wstring(r->replaced.size()) + L" newer   ·   Ctrl+Z to undo";
     else msg = std::wstring(r->kind == JobKind::Copy ? L"Copied " : L"Moved ") +
                std::to_wstring(r->kind == JobKind::Copy ? r->created.size() : r->moved.size()) + L" item" +
                ((r->kind == JobKind::Copy ? r->created.size() : r->moved.size()) == 1 ? L"" : L"s") + L"   ·   Ctrl+Z to undo";
@@ -4796,7 +5372,8 @@ static void OnJobDone(JobResult* r) {
     if (const char* env = getenv("STRATA_NOTIFY_AFTER")) longMs = (DWORD)(atoi(env) * 1000);
     if (!r->cancelled && r->ms >= longMs) {
         bool problem = r->errors > 0;
-        std::wstring title = problem ? L"Transfer finished with problems" : r->kind == JobKind::Copy ? L"Copy finished" : L"Move finished";
+        std::wstring title = problem ? L"Transfer finished with problems" : r->kind == JobKind::Copy ? L"Copy finished" :
+                             r->kind == JobKind::Zip ? L"Zip finished" : r->kind == JobKind::Extract ? L"Extract finished" : L"Move finished";
         std::wstring body = WithCommas(r->files) + (r->files == 1 ? L" file" : L" files") + L"  ·  " + FormatSize(r->bytes) + L"  ·  " +
                             FormatDuration(r->ms / 1000.0) + L"  →  " + PathLeaf(r->dest);
         if (problem) body = std::to_wstring(r->errors) + (r->errors == 1 ? L" problem" : L" problems") + L"  ·  " + body;
@@ -4818,6 +5395,7 @@ static void OnJobDone(JobResult* r) {
     std::vector<std::wstring> touched;
     for (auto& m : r->moved) { touched.push_back(m.first); touched.push_back(m.second); }
     for (auto& c : r->created) touched.push_back(c);
+    for (auto& c : r->replaced) touched.push_back(c);
     touched.push_back(PathJoin(r->dest, L"x"));
     ReloadPanesFor(touched);
     delete r;
@@ -5598,6 +6176,8 @@ static void PlayChime(bool problem) {
 static void ToggleDual() {
     g_config.layout = DualMode() ? L"single" : L"dual";
     ConfigSave();
+    if (!DualMode())   // comparing needs both panes
+        for (auto& tb : g_tabs) if (tb.compare) { tb.compare = false; ComputeCompare(tb); }
     WatchActive();
     Redraw();
 }
@@ -6097,6 +6677,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_STRATA_INDEX: SettingsOnUpdateStatus(); return 0;
         case WM_STRATA_TRAY: TrayOnMessage(hwnd, lp); return 0;
         case WM_STRATA_SEARCH: OnSearch(reinterpret_cast<SearchBatch*>(lp)); return 0;
+        case WM_STRATA_COMPARE: OnCompare(reinterpret_cast<CompareCheck*>(lp)); return 0;
+        case WM_STRATA_DUPES: OnDupes(reinterpret_cast<DupesBatch*>(lp)); return 0;
         case WM_STRATA_DIRCHANGED:
             if ((uint64_t)wp == WatchGeneration((int)lp)) SetTimer(hwnd, lp ? TIMER_REFRESH1 : TIMER_REFRESH, 350, nullptr);
             return 0;

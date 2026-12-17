@@ -3,11 +3,12 @@
 A fast, modern, keyboard-first File Explorer replacement for Windows.
 Part of the larosa023 suite of lightweight Windows apps (Foyer, Faderly, Ember, Tonely, Mantel, Marq, Lumora…).
 
-**Status: v0.3.0.** Strata has:
+**Status: v0.4.0.** Strata has:
 - dual pane with F5/F6, a transfer queue with undo, and batch rename
 - whole-PC search with filters and saved searches
 - folder sizes and a **Space treemap**, color tags, and **version stacking** for `rev1/rev2/rev3` files
 - **What changed since my last visit**, a **quick look carousel**, **Jump to folder**, a **focus filter**, and **locked and colored tabs**
+- **folder compare** in dual pane that copies the differences across, **make zip / extract all**, a **duplicate finder**, and **open terminal here** plus your own right-click actions
 - a preview panel with Git status, and archive browsing
 - themed dialogs, animations, and transfer-finished chimes and notifications
 - a built-in updater, installer or portable mode, and an optional default file manager mode
@@ -51,11 +52,15 @@ Command line: `Strata.exe "D:\Projects"` opens a folder in a new tab · `--tray`
 | **Navigate** | Enter or double-click opens (zips open like folders) · Backspace or Alt+↑ goes up · Alt+← / Alt+→ · Ctrl+L types a path · type a name to jump to it |
 | **Search** | Ctrl+K. In a folder, typing filters and **Enter** searches subfolders. On This PC it searches every drive: through [Everything](https://www.voidtools.com/) if it's running, otherwise through Strata's own index. Right-click → **Save search** for a smart folder |
 | **Files** | F2 rename (with several selected: **batch rename** with live preview) · Del → Recycle Bin · Shift+Del delete · Ctrl+C/X/V · **Ctrl+Z undo** · Ctrl+Shift+N new folder · Ctrl+Shift+C copy path · Alt+Enter properties · drag and drop anywhere |
+| **Compare** | In dual pane, **Ctrl+Shift+D** marks every item as *only here*, *newer*, *older* or *different* (same-date files are quietly greyed). Tools ▾ → **Copy new and newer to the other side** brings the other folder up to date, through the transfer queue; the older copies it replaces go to the Recycle Bin, so **Ctrl+Z** undoes all of it. Turn on **Compare contents too** to check same-size files byte by byte, and **Show only differences** to hide the rest |
+| **Zips** | **Ctrl+Shift+A** puts the selection in a new zip. **Ctrl+Shift+X** (or right-click → Extract all) unpacks .zip, .7z, .rar, .tar, .gz and more into a folder named after the archive, or into the other pane. Both run in the transfer queue and can be undone |
+| **Duplicates** | **Ctrl+Shift+U** finds identical files in the current folder or drive and its subfolders (same size, then the same SHA-256), biggest savings first. Tools ▾ → **Select extra copies** keeps the newest (or oldest) of each set; **Del** sends the rest to the Recycle Bin |
+| **Terminal & actions** | **Ctrl+`** opens Windows Terminal, PowerShell or Command Prompt in the current folder (Ctrl+Shift+` as administrator). Add your own actions in Settings → Tools, such as *Open in VS Code*; they show on right-click menus and Tools ▾, and **Ctrl+Alt+1…9** run them |
 | **Transfers** | Ctrl+J opens the queue (pause, resume, skip, cancel, speed and ETA). Long transfers end with a soft chime and an "Open folder" card |
 | **Tags** | Right-click → Tag. Click a tag in the sidebar to see everything with it |
-| **Command bar** | New ▾ · Cut · Copy · Paste · Rename · Delete · Sort ▾ · View ▾ · Filter ▾ · Changed ▾ · Undo · Select all · Properties, under the toolbar like File Explorer (hide it from View ▾) |
+| **Command bar** | New ▾ · Cut · Copy · Paste · Rename · Delete · Sort ▾ · View ▾ · Filter ▾ · Changed ▾ · Tools ▾ · Undo · Select all · Properties, under the toolbar like File Explorer (hide it from View ▾) |
 | **Sidebar** | Drag pins, drives, tags, saved searches or whole section headers to rearrange them. Click a header to collapse it |
-| **Settings** | Ctrl+, opens General, Layout (including animations and version stacking), Themes, Search, Tags, File operations (including sounds and notifications), Updates and About |
+| **Settings** | Ctrl+, opens General, Layout (including animations and version stacking), Themes, Search, Tags, File operations (including sounds and notifications), Tools (terminal, your own actions, compare), Updates and About |
 
 ### Search filters
 
@@ -113,7 +118,10 @@ src/
   window.cpp/.h     main window: title bar + tabs, toolbar, panes, sidebar, preview panel, status bar, input
   fs.cpp/.h         background folder listing, archives, drives, folder watching, path helpers
   shell.cpp/.h      icons, Windows context menu (+ cleanup), IFileOperation, clipboard, launching
-  queue.cpp/.h      transfer queue: CopyFileEx engine, pause/skip/cancel, verify, speed/ETA
+  queue.cpp/.h      transfer queue: CopyFileEx engine, pause/skip/cancel, verify, speed/ETA, zip and extract jobs
+  compare.cpp/.h    folder compare for dual pane, and planning "copy new and newer"
+  dupes.cpp/.h      duplicate finder (size, then SHA-256 of the start, then of the whole file)
+  actions.cpp/.h    open terminal here and the user's own actions
   batch.cpp/.h      batch rename with live preview
   menu.cpp/.h       themed popup menus (Strata's own menus; the Windows file menu stays native)
   dialogs.cpp/.h    themed dialogs (conflicts, confirmations, prompts) + theming for classic dialogs
@@ -148,6 +156,7 @@ res/                icon, manifest, version resource
 - [x] **Phase 5** — built-in updater, installer and portable mode, default file manager with safe fallback, backup/restore
 - [x] **Phase 6** — archive browsing, Git status, high contrast and text scaling, grid view
 - [x] **0.3** — version stacking, what changed since, Space view, quick look carousel, Jump to folder, focus filter, locked and colored tabs, animations, themed dialogs, transfer notifications
+- [x] **0.4** — folder compare with copy differences, make zip and extract all, duplicate finder, open terminal here and custom actions
 - [ ] Next: screen-reader (UI Automation) support, a network locations section in the sidebar
 
 ## Build

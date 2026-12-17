@@ -111,6 +111,7 @@ static const BoolField kBools[] = {
     {L"searchNetwork", &Config::searchNetwork}, {L"keepInTray", &Config::keepInTray}, {L"defaultFileManager", &Config::defaultFileManager},
     {L"autoCheck", &Config::autoCheck}, {L"autoInstall", &Config::autoInstall}, {L"restoreSession", &Config::restoreSession},
     {L"stackVersions", &Config::stackVersions}, {L"soundOnFinish", &Config::soundOnFinish}, {L"notifyOnFinish", &Config::notifyOnFinish},
+    {L"compareContents", &Config::compareContents}, {L"compareOnlyDiffs", &Config::compareOnlyDiffs},
 };
 
 static const StrField kStrs[] = {
@@ -122,6 +123,7 @@ static const StrField kStrs[] = {
     {L"layout", &Config::layout, {L"dual", L"single"}},
     {L"conflictDefault", &Config::conflictDefault, {L"ask", L"skip", L"replace", L"keepboth"}},
     {L"channel", &Config::channel, {L"stable", L"beta"}},
+    {L"terminal", &Config::terminal, {L"auto", L"wt", L"pwsh", L"powershell", L"cmd"}},
     {L"customTheme", &Config::customTheme, {}},
     {L"fontFamily", &Config::fontFamily, {}},
     {L"notifiedVersion", &Config::notifiedVersion, {}},
@@ -229,6 +231,12 @@ static void FromJson(const json::Value& root) {
             SavedSearch s{v.GetStr(L"name"), v.GetStr(L"root"), v.GetStr(L"query")};
             if (!s.query.empty()) c.savedSearches.push_back(s);
         }
+    c.actions.clear();
+    if (const json::Value* ac = root.Get(L"actions"); ac && ac->type == json::Value::Array)
+        for (auto& v : ac->arr) {
+            CustomAction a{v.GetStr(L"name"), v.GetStr(L"program"), v.GetStr(L"args"), v.GetBool(L"admin", false)};
+            if (!a.name.empty() && !a.program.empty()) c.actions.push_back(a);
+        }
 }
 
 static json::Value ToJson() {
@@ -312,6 +320,16 @@ static json::Value ToJson() {
         ss.arr.push_back(o);
     }
     root.Set(L"savedSearches", ss);
+    Value ac = Value::MakeArray();
+    for (auto& x : c.actions) {
+        Value o = Value::MakeObject();
+        o.Set(L"name", Value::Str(x.name));
+        o.Set(L"program", Value::Str(x.program));
+        o.Set(L"args", Value::Str(x.args));
+        if (x.admin) o.Set(L"admin", Value::Boolean(true));
+        ac.arr.push_back(o);
+    }
+    root.Set(L"actions", ac);
     return root;
 }
 

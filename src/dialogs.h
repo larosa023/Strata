@@ -13,6 +13,12 @@ struct DlgButton {
     bool danger = false;    // red (delete permanently, …)
 };
 
+struct DlgField {
+    std::wstring label;              // small caption above the box ("" = none)
+    std::wstring text;
+    std::wstring hint;               // grey placeholder
+};
+
 struct DlgSpec {
     std::wstring heading;            // the question, in bold
     std::wstring body;               // supporting text (\n for new lines; long text scrolls)
@@ -24,13 +30,15 @@ struct DlgSpec {
     bool input = false;              // show a text box
     std::wstring inputText;
     std::wstring inputHint;          // grey placeholder
+    std::vector<DlgField> fields;    // more text boxes, each with a caption (after the `input` box)
     float width = 440;               // DIPs (grows for wide button rows)
 };
 
 struct DlgResult {
     int id = 0;
     bool checked = false;
-    std::wstring text;
+    std::wstring text;                  // the `input` box (or the first field)
+    std::vector<std::wstring> fields;   // every text box, in order (the `input` box first)
 };
 
 DlgResult ShowDialog(HWND owner, const DlgSpec& spec);

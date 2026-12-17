@@ -2,7 +2,7 @@
 #pragma once
 #include "common.h"
 
-enum SettingsPage { PageGeneral = 0, PageLayout, PageThemes, PageSearch, PageTags, PageFileOps, PageUpdates, PageAbout, PageCount };
+enum SettingsPage { PageGeneral = 0, PageLayout, PageThemes, PageSearch, PageTags, PageFileOps, PageTools, PageUpdates, PageAbout, PageCount };
 void SettingsOpen(int page = -1);
 bool SettingsIsOpen();
 void SettingsOnUpdateStatus();
