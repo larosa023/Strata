@@ -478,14 +478,14 @@ void ListFolderAsync(HWND notify, int tab, uint64_t gen, const std::wstring& fol
 }
 
 // ---------------------------------------------------------------- folder watchers (one per pane slot)
-static std::atomic<uint64_t> g_watchGen[2];
-static HANDLE g_watchStop[2] = {nullptr, nullptr};
-static std::wstring g_watchPath[2];
+static std::atomic<uint64_t> g_watchGen[4];
+static HANDLE g_watchStop[4] = {nullptr, nullptr, nullptr, nullptr};
+static std::wstring g_watchPath[4];
 
-uint64_t WatchGeneration(int slot) { return g_watchGen[slot & 1].load(); }
+uint64_t WatchGeneration(int slot) { return g_watchGen[slot & 3].load(); }
 
 void WatchFolder(HWND notify, int slot, const std::wstring& folder) {
-    slot &= 1;
+    slot &= 3;
     if (_wcsicmp(g_watchPath[slot].c_str(), folder.c_str()) == 0 && (g_watchStop[slot] || folder.empty())) return;
     g_watchPath[slot] = folder;
     if (g_watchStop[slot]) { SetEvent(g_watchStop[slot]); CloseHandle(g_watchStop[slot]); g_watchStop[slot] = nullptr; }

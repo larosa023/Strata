@@ -51,7 +51,7 @@ void ListDrivesAsync(HWND notify);
 // Drive display name, e.g. "Local Disk (C:)"
 std::wstring DriveDisplayName(const DriveInfo& d);
 
-// Watch a folder for changes in one of two slots (one per pane); posts WM_STRATA_DIRCHANGED(gen, slot).
+// Watch a folder for changes in one of four slots (one per pane); posts WM_STRATA_DIRCHANGED(gen, slot).
 // An empty path stops watching that slot.
 void WatchFolder(HWND notify, int slot, const std::wstring& folder);
 uint64_t WatchGeneration(int slot);

@@ -480,8 +480,8 @@ static void BuildAbout(std::vector<Ctl>& v) {
                         {{L"Open data folder", [] { ShellOpen(DataDir().c_str()); }},
                          {L"Open log", [] { ShellOpen((DataDir() + L"\\strata.log").c_str()); }}}));
     v.push_back(Header(L"Keyboard"));
-    v.push_back(Info(L"Tab switch pane  \x00B7  F5 copy to other pane  \x00B7  F6 move  \x00B7  F2 rename  \x00B7  Del Recycle Bin  \x00B7  Ctrl+Z undo\n"
-                     L"Ctrl+K search  \x00B7  Ctrl+L path  \x00B7  Space preview  \x00B7  Ctrl+G grid  \x00B7  Ctrl+\\ dual pane  \x00B7  Ctrl+P preview panel\n"
+    v.push_back(Info(L"Tab next pane  \x00B7  F5 copy to the next pane  \x00B7  F6 move  \x00B7  F2 rename  \x00B7  Del Recycle Bin  \x00B7  Ctrl+Z undo\n"
+                     L"Ctrl+K search  \x00B7  Ctrl+L path  \x00B7  Space preview  \x00B7  Ctrl+G grid  \x00B7  Ctrl+\\ split screen  \x00B7  Ctrl+Shift+\\ split again  \x00B7  Ctrl+P preview panel\n"
                      L"Ctrl+T new tab  \x00B7  Ctrl+W close  \x00B7  Ctrl+Shift+T reopen  \x00B7  Alt+\x2190/\x2192 back/forward  \x00B7  Backspace up\n"
                      L"Ctrl+C / X / V  \x00B7  Ctrl+Shift+C copy path  \x00B7  Ctrl+Shift+N new folder  \x00B7  Ctrl+H hidden items  \x00B7  Ctrl+, settings\n"
                      L"Ctrl+Shift+D compare panes  \x00B7  Ctrl+Shift+U duplicates  \x00B7  Ctrl+Shift+A add to zip  \x00B7  Ctrl+Shift+X extract all  \x00B7  Ctrl+` terminal"));
@@ -578,7 +578,7 @@ static void BuildTools(std::vector<Ctl>& v) {
     }
     v.push_back(Buttons(nullptr, nullptr, add, 0));
     v.push_back(Header(L"Compare folders"));
-    v.push_back(Info(L"In dual pane, Ctrl+Shift+D marks what is only on one side, newer, older or different. Tools \x25BE Copy new and newer "
+    v.push_back(Info(L"With the window split, Ctrl+Shift+D marks what is only on one side, newer, older or different. Tools \x25BE Copy new and newer "
                      L"brings the other side up to date; the older copies it replaces go to the Recycle Bin, and Ctrl+Z undoes it all."));
     v.push_back(Toggle(L"Compare contents too", L"Files with the same size are read and compared byte by byte, not just by date. Slower on big folders.",
                        [] { return g_config.compareContents; }, [](bool b) { g_config.compareContents = b; Changed(); }));
@@ -755,7 +755,7 @@ static D2D1_RECT_F Inset_(const D2D1_RECT_F& r, float d) { return D2D1::RectF(r.
 
 static void DrawLayoutCard(float x, float y, float w, float h, int idx, int ctl) {
     const wchar_t* ids[] = {L"dual", L"single"};
-    const wchar_t* names[] = {L"Dual pane", L"Single pane"};
+    const wchar_t* names[] = {L"Split panes", L"Single pane"};
     bool sel = g_config.layout == ids[idx];
     bool hot = Hot(ctl, idx);
     const Theme& t = g_theme;

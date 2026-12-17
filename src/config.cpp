@@ -127,6 +127,7 @@ static const StrField kStrs[] = {
     {L"customTheme", &Config::customTheme, {}},
     {L"fontFamily", &Config::fontFamily, {}},
     {L"notifiedVersion", &Config::notifiedVersion, {}},
+    {L"split", &Config::split, {}},
 };
 
 static const FloatField kFloats[] = {
@@ -202,8 +203,8 @@ static void FromJson(const json::Value& root) {
             for (auto& v : tabs->arr) {
                 if (v.type == json::Value::String) c.session.push_back({v.s, v.s, 0});   // 0.1.x format
                 else if (v.type == json::Value::Object)
-                    c.session.push_back({v.GetStr(L"left"), v.GetStr(L"right"), std::clamp((int)v.GetNum(L"active", 0), 0, 1),
-                                         v.GetNum(L"locked", 0) != 0, (uint32_t)v.GetNum(L"color", 0)});
+                    c.session.push_back({v.GetStr(L"left"), v.GetStr(L"right"), std::clamp((int)v.GetNum(L"active", 0), 0, 3),
+                                         v.GetNum(L"locked", 0) != 0, (uint32_t)v.GetNum(L"color", 0), StrList(v.Get(L"panes"))});
             }
         }
         c.sessionActive = (int)s->GetNum(L"active", 0);
@@ -287,6 +288,7 @@ static json::Value ToJson() {
         o.Set(L"active", Value::Num(t.activePane));
         if (t.locked) o.Set(L"locked", Value::Num(1));
         if (t.color) o.Set(L"color", Value::Num(t.color));
+        if (!t.panes.empty()) o.Set(L"panes", StrArray(t.panes));
         tabs.arr.push_back(o);
     }
     s.Set(L"tabs", tabs);

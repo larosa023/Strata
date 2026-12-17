@@ -1,9 +1,9 @@
-## Strata 0.4.0
+## Strata 0.5.0
 
-- **Compare two folders.** In dual pane, press **Ctrl+Shift+D** (or Tools ▾ → Compare the two panes). Every file and folder is marked *only here*, *newer*, *older* or *different*, and what's the same on both sides fades back. Folders on both sides are checked all the way down.
-- **Copy the differences across.** Tools ▾ → **Copy new and newer to the other side** copies what's missing and what's newer, through the transfer queue. Older copies it replaces go to the Recycle Bin first, so **Ctrl+Z** undoes everything. Select items first to copy only those.
-- **Compare contents too** (optional) checks same-size files byte by byte, and **Show only differences** hides the rest.
-- **Add to zip** (**Ctrl+Shift+A**) puts the selection in a new zip, and **Extract all** (**Ctrl+Shift+X**) unpacks .zip, .7z, .rar, .tar and .gz files into a folder named after the archive, here or in the other pane. Both run in the transfer queue with pause and cancel, and can be undone.
-- **Find duplicates** (**Ctrl+Shift+U**) looks through the current folder or drive and lists identical files in sets, biggest savings first. **Select extra copies** keeps the newest (or oldest) of each set, and Delete sends the rest to the Recycle Bin.
-- **Open terminal here** (**Ctrl+`**, or Ctrl+Shift+` as administrator) opens Windows Terminal, PowerShell or Command Prompt in the current folder. Pick which one in Settings → Tools.
-- **Your own actions.** Add programs and scripts in Settings → Tools (ready-made ones for VS Code, Notepad and PowerShell scripts). They show on right-click menus and under the new **Tools ▾** button, and **Ctrl+Alt+1…9** run them.
+- **Split screen, up to four folders in one window.** Dual pane grew into a real split: two side by side, two stacked, three across, one big pane with two stacked beside it, or a 2 × 2 grid. Pick a layout from View ▾ → **Split screen**, or the ⋯ menu → View.
+- **Drag a tab onto the folders to split.** Drop it on the left, right, top or bottom edge of a pane to open it there as a new pane, or in the middle of a pane to open it in that pane. Esc calls the drag off, and dropping it outside the window still gives it its own window.
+- **Resize panes** by dragging the dividers between them. Double-click a divider to make the two panes the same size.
+- **Keys:** **Ctrl+\\** turns the split on and off, **Ctrl+Shift+\\** splits the pane you're in, **Ctrl+Shift+W** closes it, and **Tab** / **Shift+Tab** move between panes.
+- With three or four panes, each pane shows its folder name at the top with a ✕ to close it, and right-clicking an item offers **Copy to** and **Move to** for each of the other panes. **F5** / **F6** send the selection to the next pane.
+- Your layout, divider positions and every pane's folder are remembered between runs.
+- **Compare** (Ctrl+Shift+D) works on the first two panes.

@@ -3,12 +3,12 @@
 A fast, modern, keyboard-first File Explorer replacement for Windows.
 Part of the larosa023 suite of lightweight Windows apps (Foyer, Faderly, Ember, Tonely, Mantel, Marq, Lumora…).
 
-**Status: v0.4.0.** Strata has:
-- dual pane with F5/F6, a transfer queue with undo, and batch rename
+**Status: v0.5.0.** Strata has:
+- **split screen** with up to four folders in one window (drag a tab onto a pane to split), F5/F6, a transfer queue with undo, and batch rename
 - whole-PC search with filters and saved searches
 - folder sizes and a **Space treemap**, color tags, and **version stacking** for `rev1/rev2/rev3` files
 - **What changed since my last visit**, a **quick look carousel**, **Jump to folder**, a **focus filter**, and **locked and colored tabs**
-- **folder compare** in dual pane that copies the differences across, **make zip / extract all**, a **duplicate finder**, and **open terminal here** plus your own right-click actions
+- **folder compare** between two panes that copies the differences across, **make zip / extract all**, a **duplicate finder**, and **open terminal here** plus your own right-click actions
 - a preview panel with Git status, and archive browsing
 - themed dialogs, animations, and transfer-finished chimes and notifications
 - a built-in updater, installer or portable mode, and an optional default file manager mode
@@ -42,17 +42,18 @@ Command line: `Strata.exe "D:\Projects"` opens a folder in a new tab · `--tray`
 
 | | |
 |---|---|
-| **Panes** | **Tab** switches panes · **F5** copy / **F6** move the selection to the other pane · Ctrl+\\ dual / single · Ctrl+Shift+G grid · **Ctrl+Shift+S Space view** · Ctrl+P preview panel · Ctrl+B sidebar |
+| **Panes** | **Tab** / Shift+Tab move between panes · **F5** copy / **F6** move the selection to the next pane · Ctrl+\\ split / single · Ctrl+Shift+G grid · **Ctrl+Shift+S Space view** · Ctrl+P preview panel · Ctrl+B sidebar |
+| **Split screen** | Up to four folders in one window: side by side, stacked, three across, one big with two stacked, or 2 × 2 (View ▾ → **Split screen**). **Drag a tab onto a pane's edge** to split it there, or onto its middle to open it in that pane. **Ctrl+Shift+\\** splits the pane you're in, **Ctrl+Shift+W** closes it, drag a divider to resize (double-click to even it out). Layout and folders are remembered |
 | **Jump** | **Ctrl+G** opens a fuzzy search over the folders you use, most frequent and recent first. Type "smi bid" for `D:\Bids\2026\Smith Library`. Enter goes there, Ctrl+Enter opens a new tab, Shift+Enter uses the other pane |
 | **Quick look** | **Space** opens a big preview; **← →** flip through the folder; Enter opens the file; Space or Esc closes |
 | **Focus** | **Ctrl+Shift+F** shows only PDFs, drawings, Office files, images, recent changes, a tag, or the same type as the selection. The filter stays while you browse; Esc or the chip's ✕ shows everything again |
 | **What changed** | **Ctrl+Shift+H** lists every file in this folder and its subfolders changed since your last visit, today, this week, this month, or since a date |
 | **Versions** | `Plans_rev1/rev2/rev3.pdf`, `(2)`, `- Copy` and dated copies stack under the newest. Click "3 versions", or press → / ←, to expand or collapse |
-| **Tabs** | Ctrl+T new · Ctrl+W close · Ctrl+Shift+T reopen closed · Ctrl+Tab / Ctrl+1…9 · drag to reorder · **drag a tab off the bar to open it in its own window** (or onto another Strata window to move it there) · right-click → **Lock tab to this folder** or **Tab color** |
+| **Tabs** | Ctrl+T new · Ctrl+W close · Ctrl+Shift+T reopen closed · Ctrl+Tab / Ctrl+1…9 · drag to reorder · **drag a tab out of the window to open it in its own window** (or onto another Strata window to move it there), or onto a pane to split · right-click → **Lock tab to this folder** or **Tab color** |
 | **Navigate** | Enter or double-click opens (zips open like folders) · Backspace or Alt+↑ goes up · Alt+← / Alt+→ · Ctrl+L types a path · type a name to jump to it |
 | **Search** | Ctrl+K. In a folder, typing filters and **Enter** searches subfolders. On This PC it searches every drive: through [Everything](https://www.voidtools.com/) if it's running, otherwise through Strata's own index. Right-click → **Save search** for a smart folder |
 | **Files** | F2 rename (with several selected: **batch rename** with live preview) · Del → Recycle Bin · Shift+Del delete · Ctrl+C/X/V · **Ctrl+Z undo** · Ctrl+Shift+N new folder · Ctrl+Shift+C copy path · Alt+Enter properties · drag and drop anywhere |
-| **Compare** | In dual pane, **Ctrl+Shift+D** marks every item as *only here*, *newer*, *older* or *different* (same-date files are quietly greyed). Tools ▾ → **Copy new and newer to the other side** brings the other folder up to date, through the transfer queue; the older copies it replaces go to the Recycle Bin, so **Ctrl+Z** undoes all of it. Turn on **Compare contents too** to check same-size files byte by byte, and **Show only differences** to hide the rest |
+| **Compare** | With the window split, **Ctrl+Shift+D** compares the first two panes and marks every item as *only here*, *newer*, *older* or *different* (same-date files are quietly greyed). Tools ▾ → **Copy new and newer to the other side** brings the other folder up to date, through the transfer queue; the older copies it replaces go to the Recycle Bin, so **Ctrl+Z** undoes all of it. Turn on **Compare contents too** to check same-size files byte by byte, and **Show only differences** to hide the rest |
 | **Zips** | **Ctrl+Shift+A** puts the selection in a new zip. **Ctrl+Shift+X** (or right-click → Extract all) unpacks .zip, .7z, .rar, .tar, .gz and more into a folder named after the archive, or into the other pane. Both run in the transfer queue and can be undone |
 | **Duplicates** | **Ctrl+Shift+U** finds identical files in the current folder or drive and its subfolders (same size, then the same SHA-256), biggest savings first. Tools ▾ → **Select extra copies** keeps the newest (or oldest) of each set; **Del** sends the rest to the Recycle Bin |
 | **Terminal & actions** | **Ctrl+`** opens Windows Terminal, PowerShell or Command Prompt in the current folder (Ctrl+Shift+` as administrator). Add your own actions in Settings → Tools, such as *Open in VS Code*; they show on right-click menus and Tools ▾, and **Ctrl+Alt+1…9** run them |

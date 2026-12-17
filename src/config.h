@@ -25,6 +25,7 @@ struct SessionTab {
     int activePane = 0;
     bool locked = false;      // a locked tab stays on its folder (navigating opens a new tab)
     uint32_t color = 0;       // tab color (0 = none)
+    std::vector<std::wstring> panes;   // every pane slot's folder (split screen keeps up to 4); empty = only left/right
 };
 
 // A user-defined command on the right-click menu and the Tools menu (Settings > Actions)
@@ -63,6 +64,7 @@ struct Config {
     // ---- Layout
     std::wstring layout = L"dual";         // dual, single
     float paneRatio = 0.5f;
+    std::wstring split;                    // split screen arrangement (see window.cpp SplitParse); "" = two side by side
     bool showSidebar = true;
     bool showPreview = false;
     bool showStatusBar = true;

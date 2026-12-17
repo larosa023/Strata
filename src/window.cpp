@@ -114,10 +114,11 @@ struct Pane {
 };
 }  // namespace
 
+constexpr int kMaxPanes = 4;                 // split screen: up to four folder panes in one window
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
 struct Tab {
     int id = 0;
-    Pane pane[2];
+    Pane pane[kMaxPanes];                    // slots 0..n-1 are on screen (n = panes in the split layout)
     int active = 0;                          // which pane has focus
     bool locked = false;                     // stays on its folders: navigating opens a new tab
     uint32_t color = 0;                      // tab color (0 = none)
@@ -137,7 +138,8 @@ enum ZoneKind {
     ZCrumbOverflow, ZSearch, ZSearchClear, ZMenu, ZSideThisPC, ZSidePin, ZSideDrive, ZSideSplitter, ZHeader, ZHeaderDiv,
     ZList, ZScrollbar, ZPaneSplitter, ZPreviewSplitter, ZViewSwitch, ZUpdatePill, ZQueueStatus, ZQueueJobPause, ZQueueJobCancel,
     ZQueueClear, ZQueueClose, ZPreviewButton, ZSideTag, ZSideSaved, ZSideRecent, ZSideSection, ZPreviewToggle,
-    ZCmd, ZStack, ZFocusChip, ZFocusClear, ZJumpItem, ZQlPrev, ZQlNext, ZQlClose, ZQlOpen, ZOverlay, ZToast, ZToastAction, ZToastClose
+    ZCmd, ZStack, ZFocusChip, ZFocusClear, ZJumpItem, ZQlPrev, ZQlNext, ZQlClose, ZQlOpen, ZOverlay, ZToast, ZToastAction, ZToastClose,
+    ZPaneSplitterH, ZPaneCaption, ZPaneClose
 };
 }  // namespace
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
@@ -187,6 +189,17 @@ static TextInput* g_dragInput = nullptr;
 static D2D1_RECT_F g_dragInputBox{};
 static int g_pressRow = -1;
 static ZoneKind g_pressKind = ZNone;   // zone a button press started on
+static int g_dragPrevTabId = 0;        // the tab that was in front before a tab press (shown while splitting)
+// dragging a tab onto the panes: drop it on an edge to split there, in the middle to open it in that pane
+namespace {
+struct SplitDrop {
+    bool on = false;
+    int slot = -1;                     // pane under the cursor
+    int edge = -1;                     // 0 left, 1 right, 2 top, 3 bottom, 4 middle (open here)
+    D2D1_RECT_F hl{};                  // highlighted area
+};
+}  // namespace
+static SplitDrop g_splitDrop;
 
 // type-ahead
 static std::wstring g_typeBuf;
@@ -223,8 +236,159 @@ static float RowH() {
 
 static Tab& TB() { return g_tabs[g_active]; }
 static Pane& T() { return g_tabs[g_active].pane[g_tabs[g_active].active]; }
-static Pane& OtherPane() { return g_tabs[g_active].pane[1 - g_tabs[g_active].active]; }
-static bool DualMode() { return g_config.layout == L"dual"; }
+
+// ============================================================ split screen layout
+// The window can show up to four folder panes: side by side, stacked, or mixed (a 2 x 2 grid, one big pane
+// with two stacked beside it …). The layout is window-wide, like dual pane always was: every tab fills the
+// same panes with its own folders. It's a two-level split: "groups" run along the main direction (columns,
+// or rows when `rows` is set) and each group holds one or two panes split the other way. Slots 0..n-1 of
+// every tab are the panes on screen; slots 0 and 1 are the two that Compare looks at.
+namespace {
+struct SplitGroup {
+    float size = 1;                  // share of the main direction
+    std::vector<int> slots;          // pane slots in this group
+    std::vector<float> sizes;        // their shares of the group
+};
+struct SplitLayout {
+    bool rows = false;               // groups are stacked rows (otherwise side-by-side columns)
+    std::vector<SplitGroup> groups;
+};
+}  // namespace
+static SplitLayout g_split;
+
+static int SplitCount(const SplitLayout& L) {
+    int n = 0;
+    for (auto& g : L.groups) n += (int)g.slots.size();
+    return n;
+}
+static SplitLayout SplitMake(bool rows, std::initializer_list<std::initializer_list<int>> groups) {
+    SplitLayout L;
+    L.rows = rows;
+    for (auto& g : groups) {
+        SplitGroup sg;
+        sg.size = 1.0f / groups.size();
+        for (int s : g) { sg.slots.push_back(s); sg.sizes.push_back(1.0f / g.size()); }
+        L.groups.push_back(sg);
+    }
+    return L;
+}
+// Tidy up: no empty groups, shares that add up to 1, and a lone group of several panes turned the other way
+static void SplitNormalize(SplitLayout& L) {
+    L.groups.erase(std::remove_if(L.groups.begin(), L.groups.end(), [](const SplitGroup& g) { return g.slots.empty(); }), L.groups.end());
+    if (L.groups.size() == 1 && L.groups[0].slots.size() > 1) {
+        SplitGroup one = L.groups[0];
+        L.rows = !L.rows;
+        L.groups.clear();
+        for (size_t i = 0; i < one.slots.size(); ++i) L.groups.push_back({one.sizes[i], {one.slots[i]}, {1.0f}});
+    }
+    float total = 0;
+    for (auto& g : L.groups) total += std::max(0.02f, g.size);
+    for (auto& g : L.groups) {
+        g.size = std::max(0.02f, g.size) / total;
+        g.sizes.resize(g.slots.size(), 1.0f);
+        float t2 = 0;
+        for (float& f : g.sizes) t2 += std::max(0.02f, f);
+        for (float& f : g.sizes) f = std::max(0.02f, f) / t2;
+    }
+}
+// "c;0.5:0,1;0.5:1,1" = columns; a group is "share:slot,share/slot,share"
+static std::wstring SplitFormat(const SplitLayout& L) {
+    std::wstring s = L.rows ? L"r" : L"c";
+    wchar_t buf[32];
+    for (auto& g : L.groups) {
+        swprintf(buf, 32, L";%.4g:", g.size);
+        s += buf;
+        for (size_t i = 0; i < g.slots.size(); ++i) {
+            swprintf(buf, 32, L"%ls%d,%.4g", i ? L"/" : L"", g.slots[i], g.sizes[i]);
+            s += buf;
+        }
+    }
+    return s;
+}
+static bool SplitParse(const std::wstring& s, SplitLayout& out) {
+    if (s.size() < 2 || (s[0] != L'c' && s[0] != L'r')) return false;
+    SplitLayout L;
+    L.rows = s[0] == L'r';
+    std::vector<int> seen;
+    size_t a = 2;
+    while (a <= s.size()) {
+        size_t b = s.find(L';', a);
+        if (b == std::wstring::npos) b = s.size();
+        std::wstring part = s.substr(a, b - a);
+        size_t colon = part.find(L':');
+        if (colon == std::wstring::npos) return false;
+        SplitGroup g;
+        g.size = (float)_wtof(part.substr(0, colon).c_str());
+        std::wstring rest = part.substr(colon + 1);
+        size_t c = 0;
+        while (c <= rest.size()) {
+            size_t d = rest.find(L'/', c);
+            if (d == std::wstring::npos) d = rest.size();
+            std::wstring pane = rest.substr(c, d - c);
+            size_t comma = pane.find(L',');
+            if (comma == std::wstring::npos) return false;
+            int slot = _wtoi(pane.substr(0, comma).c_str());
+            if (slot < 0 || slot >= kMaxPanes || std::find(seen.begin(), seen.end(), slot) != seen.end()) return false;
+            seen.push_back(slot);
+            g.slots.push_back(slot);
+            g.sizes.push_back((float)_wtof(pane.substr(comma + 1).c_str()));
+            c = d + 1;
+        }
+        if (g.slots.empty()) return false;
+        L.groups.push_back(g);
+        a = b + 1;
+    }
+    // slots must be exactly 0..n-1
+    std::sort(seen.begin(), seen.end());
+    for (int i = 0; i < (int)seen.size(); ++i) if (seen[i] != i) return false;
+    if (seen.size() < 2) return false;
+    SplitNormalize(L);
+    out = L;
+    return true;
+}
+static SplitLayout SplitDefault() {
+    SplitLayout L = SplitMake(false, {{0}, {1}});
+    L.groups[0].size = std::clamp(g_config.paneRatio, 0.2f, 0.8f);
+    L.groups[1].size = 1 - L.groups[0].size;
+    return L;
+}
+static void SplitLoad() { if (!SplitParse(g_config.split, g_split)) g_split = SplitDefault(); }
+static void SplitStore() { g_config.split = SplitFormat(g_split); }
+// More than one pane on screen
+static bool DualMode() { return g_config.layout == L"dual" && SplitCount(g_split) > 1; }
+static int PaneCount() { return DualMode() ? SplitCount(g_split) : 1; }
+// The pane slots on screen, in reading order (left to right, then top to bottom)
+static std::vector<int> VisibleSlots() {
+    if (g_tabs.empty()) return {0};
+    if (!DualMode()) return {TB().active};
+    std::vector<std::pair<std::pair<int, int>, int>> keyed;   // ((row, column), slot)
+    if (!g_split.rows) {
+        // columns: a pane's row is 0 (top) or 1 (bottom half of its column)
+        for (int c = 0; c < (int)g_split.groups.size(); ++c)
+            for (int r = 0; r < (int)g_split.groups[c].slots.size(); ++r) keyed.push_back({{r, c}, g_split.groups[c].slots[r]});
+    } else {
+        for (int r = 0; r < (int)g_split.groups.size(); ++r)
+            for (int c = 0; c < (int)g_split.groups[r].slots.size(); ++c) keyed.push_back({{r, c}, g_split.groups[r].slots[c]});
+    }
+    std::sort(keyed.begin(), keyed.end());
+    std::vector<int> out;
+    for (auto& k : keyed) out.push_back(k.second);
+    return out;
+}
+static bool SlotVisible(int slot) {
+    for (int s : VisibleSlots()) if (s == slot) return true;
+    return false;
+}
+// The next / previous pane on screen from the active one
+static int NeighborSlot(int dir) {
+    auto v = VisibleSlots();
+    int a = TB().active;
+    auto it = std::find(v.begin(), v.end(), a);
+    int i = it == v.end() ? 0 : (int)(it - v.begin());
+    return v[((i + dir) % (int)v.size() + (int)v.size()) % (int)v.size()];
+}
+// F5 / F6 / "other pane": the next pane on screen
+static Pane& OtherPane() { return TB().pane[NeighborSlot(1)]; }
 // The This PC page lists drives (unless it's showing search results)
 static bool DriveView(const Pane& t) { return t.path.empty() && !t.searchActive; }
 // A pane that shows a real folder (not This PC, search results, a tag or the inside of an archive)
@@ -293,7 +457,7 @@ static float Since(DWORD t0, float ms) {
     AnimKick(d - el);
     return Ease(el / d);
 }
-static Anim g_aSidebar, g_aPreview, g_aTab, g_aPaneBar;
+static Anim g_aSidebar, g_aPreview, g_aTab;
 
 // ============================================================ overlay state
 // Quick look (Space): a big preview you flip through with the arrow keys
@@ -317,6 +481,11 @@ static size_t g_overlayZoneStart = (size_t)-1;   // zones from here on belong to
 constexpr UINT_PTR TIMER_TOAST = 15;
 // Slow double-click (click an already-selected item's name, wait) renames it, like File Explorer
 constexpr UINT_PTR TIMER_CLICKRENAME = 16;
+constexpr UINT_PTR TIMER_REFRESH2 = 17, TIMER_REFRESH3 = 18;   // (reload the third / fourth pane after a change on disk)
+static UINT_PTR RefreshTimer(int slot) {
+    static const UINT_PTR ids[kMaxPanes] = {TIMER_REFRESH, TIMER_REFRESH1, TIMER_REFRESH2, TIMER_REFRESH3};
+    return ids[slot & 3];
+}
 static int g_clickRenameRow = -1;
 static bool g_pressCanRename = false;
 static DWORD g_activatedAt = 0;
@@ -664,12 +833,12 @@ static void SelectRange(Pane& t, int a, int b, bool add) {
 
 // ============================================================ navigation
 static void WatchActive() {
-    if (g_tabs.empty()) { WatchFolder(g_hwnd, 0, L""); WatchFolder(g_hwnd, 1, L""); return; }
+    if (g_tabs.empty()) { for (int i = 0; i < kMaxPanes; ++i) WatchFolder(g_hwnd, i, L""); return; }
     Tab& tb = TB();
-    // watch both visible panes (only the active one in single-pane mode)
-    for (int i = 0; i < 2; ++i) {
+    // watch the panes on screen (only the active one in single-pane mode)
+    for (int i = 0; i < kMaxPanes; ++i) {
         const Pane& p = tb.pane[i];
-        bool visible = DualMode() || i == tb.active;
+        bool visible = SlotVisible(i);
         WatchFolder(g_hwnd, i, visible && !p.searchActive && p.tagFilter.empty() ? p.path : L"");
     }
 }
@@ -717,7 +886,8 @@ static void Load(Pane& t, bool keepState) {
     ListFolderAsync(g_hwnd, t.id, t.gen, t.path);
 }
 
-static int AddTab(const std::wstring& left, bool activate, int insertAt, const std::wstring* right, int activePane);
+static int AddTab(const std::wstring& left, bool activate, int insertAt, const std::wstring* right, int activePane,
+                  const std::vector<std::wstring>* all);
 // Recent folders + visit history (for Jump to folder and "since my last visit")
 static void NoteFolderOpened(const std::wstring& p) {
     if (p.empty()) return;
@@ -729,7 +899,7 @@ static void NoteFolderOpened(const std::wstring& p) {
 }
 static int TabIndexOf(const Pane& p) {
     for (int i = 0; i < (int)g_tabs.size(); ++i)
-        if (&g_tabs[i].pane[0] == &p || &g_tabs[i].pane[1] == &p) return i;
+        for (auto& pn : g_tabs[i].pane) if (&pn == &p) return i;
     return -1;
 }
 // A locked tab stays on its folder: going somewhere else opens a new tab next to it instead.
@@ -738,7 +908,7 @@ static bool LockedRedirect(Pane& t, const std::wstring& path) {
     if (ti < 0 || !g_tabs[ti].locked) return false;
     std::wstring p = NormalizeFolder(path);
     if (_wcsicmp(p.c_str(), t.path.c_str()) == 0) return false;
-    AddTab(p, true, ti + 1, nullptr, 0);
+    AddTab(p, true, ti + 1, nullptr, 0, nullptr);
     SetStatus(L"This tab is locked, so the folder opened in a new tab");
     return true;
 }
@@ -895,21 +1065,38 @@ static void GoUp(Pane& t) {
 
 static void ApplyFolderView(Pane& t);
 
-// A tab holds two panes. `right` defaults to `left`.
-static int AddTab(const std::wstring& left, bool activate, int insertAt = -1, const std::wstring* right = nullptr, int activePane = 0) {
+// Panes of a tab that are on screen but haven't listed their folder yet (panes load when first shown)
+static void LoadShownPanes(Tab& tb) {
+    for (int i = 0; i < kMaxPanes; ++i) {
+        Pane& p = tb.pane[i];
+        bool shown = DualMode() ? i < SplitCount(g_split) : i == tb.active;
+        if (shown && !p.loaded && !p.loading) { ApplyFolderView(p); Load(p, false); }
+    }
+}
+
+// A tab holds up to four panes (as many as the split layout shows). `right` defaults to `left`;
+// `all` (when given) has every slot's folder.
+static int AddTab(const std::wstring& left, bool activate, int insertAt = -1, const std::wstring* right = nullptr, int activePane = 0,
+                  const std::vector<std::wstring>* all = nullptr) {
     Tab t;
     t.id = g_nextTabId++;
-    t.pane[0].id = g_nextTabId++;
-    t.pane[1].id = g_nextTabId++;
-    t.pane[0].path = NormalizeFolder(left);
-    t.pane[1].path = NormalizeFolder(right ? *right : left);
-    t.active = activePane & 1;
+    for (int i = 0; i < kMaxPanes; ++i) {
+        t.pane[i].id = g_nextTabId++;
+        std::wstring p = i == 0 ? left : i == 1 && right ? *right : left;
+        if (all && i < (int)all->size()) p = (*all)[i];
+        t.pane[i].path = NormalizeFolder(p);
+    }
+    t.active = std::clamp(activePane, 0, kMaxPanes - 1);
+    if (t.active >= SplitCount(g_split)) {   // keep the focused folder on screen
+        std::swap(t.pane[t.active], t.pane[0]);
+        t.active = 0;
+    }
     t.born = GetTickCount();
     if (insertAt < 0 || insertAt > (int)g_tabs.size()) insertAt = (int)g_tabs.size();
     g_tabs.insert(g_tabs.begin() + insertAt, std::move(t));
     if (activate) g_active = insertAt;
     else if (insertAt <= g_active && g_tabs.size() > 1) ++g_active;
-    for (auto& p : g_tabs[insertAt].pane) { ApplyFolderView(p); Load(p, false); }
+    LoadShownPanes(g_tabs[insertAt]);
     if (activate) NoteFolderOpened(g_tabs[insertAt].pane[g_tabs[insertAt].active].path);
     if (activate) {
         WatchActive();
@@ -923,8 +1110,11 @@ static void ActivateTab(int i) {
     if (i < 0 || i >= (int)g_tabs.size()) return;
     if (g_focus == Focus::Rename || g_focus == Focus::Path) g_focus = Focus::List;
     g_active = i;
-    for (auto& p : TB().pane)
-        if (p.loaded && !p.loading && !p.searchActive && GetTickCount() - p.loadedAt > 1500) Load(p, true);
+    for (int k = 0; k < kMaxPanes; ++k) {
+        Pane& p = TB().pane[k];
+        if (SlotVisible(k) && p.loaded && !p.loading && !p.searchActive && GetTickCount() - p.loadedAt > 1500) Load(p, true);
+    }
+    LoadShownPanes(TB());
     WatchActive();
     if (g_focus == Focus::Search && T().filter.text.empty()) g_focus = Focus::List;
     Redraw();
@@ -932,14 +1122,176 @@ static void ActivateTab(int i) {
 
 static void SetActivePane(int i) {
     Tab& tb = TB();
-    if (i == tb.active || i < 0 || i > 1) return;
+    if (i == tb.active || i < 0 || i >= kMaxPanes || !SlotVisible(i)) return;
     if (g_focus == Focus::Rename || g_focus == Focus::Path) g_focus = Focus::List;
     if (g_focus == Focus::Search) g_focus = Focus::List;
     tb.active = i;
     Redraw();
 }
 
-static SessionTab TabState(const Tab& t) { return {t.pane[0].path, t.pane[1].path, t.active, t.locked, t.color}; }
+// ---- changing the split layout
+static void ComputeCompare(Tab& tb);
+
+// After the layout changed: each tab's focused pane must be on screen, newly shown panes list their
+// folders, the watchers follow and Compare pairs up the (new) first two panes.
+static void SplitChanged() {
+    int n = SplitCount(g_split);
+    for (auto& tb : g_tabs) {
+        if (tb.active >= n) { std::swap(tb.pane[tb.active], tb.pane[0]); tb.active = 0; }
+        bool comparing = tb.compare;
+        for (auto& p : tb.pane) comparing |= p.comparing;
+        if (comparing) ComputeCompare(tb);
+    }
+    if (!g_tabs.empty()) LoadShownPanes(TB());
+    SplitStore();
+    ConfigSave();
+    WatchActive();
+    Redraw();
+}
+
+// Turn a pane slot into a fresh view of `path` (keeping `from`'s back / forward history when given)
+static void ResetPane(Pane& p, const std::wstring& path, const Pane* from = nullptr) {
+    Pane fresh;
+    fresh.id = g_nextTabId++;
+    fresh.path = NormalizeFolder(path);
+    if (from) { fresh.back = from->back; fresh.fwd = from->fwd; }
+    fresh.shownAt = GetTickCount();
+    p = std::move(fresh);
+    ApplyFolderView(p);
+    Load(p, false);
+}
+
+// Split pane `at` (dir 0 left, 1 right, 2 above, 3 below): returns the new pane's slot, or -1 when the
+// window already shows four panes. The new slot is the old pane count, so slots stay 0..n-1.
+static int SplitInsert(int at, int dir) {
+    if (g_tabs.empty()) return -1;
+    if (!DualMode()) {
+        // one pane on screen: start a new split from it (the focused folder becomes slot 0)
+        Tab& tb = TB();
+        if (tb.active != 0) { std::swap(tb.pane[tb.active], tb.pane[0]); tb.active = 0; }
+        at = 0;
+        g_split = SplitMake(dir >= 2, {{0}});
+    }
+    int n = SplitCount(g_split);
+    if (n >= kMaxPanes) return -1;
+    bool vertical = dir >= 2, before = dir == 0 || dir == 2;
+    bool along = vertical == g_split.rows;   // a new column next to a column / a new row next to a row
+    for (size_t gi = 0; gi < g_split.groups.size(); ++gi) {
+        SplitGroup& g = g_split.groups[gi];
+        auto it = std::find(g.slots.begin(), g.slots.end(), at);
+        if (it == g.slots.end()) continue;
+        if (along && g.slots.size() == 1) {
+            float half = g.size / 2;
+            g.size = half;
+            SplitGroup ng;
+            ng.size = half;
+            ng.slots = {n};
+            ng.sizes = {1.0f};
+            g_split.groups.insert(g_split.groups.begin() + gi + (before ? 0 : 1), ng);
+        } else if (along) {
+            // the pane shares its column with others: split it the other way inside a new layer isn't
+            // possible in a two-level layout, so the new pane takes a whole column / row next to it
+            float third = g.size / 3;
+            g.size -= third;
+            SplitGroup ng;
+            ng.size = third;
+            ng.slots = {n};
+            ng.sizes = {1.0f};
+            g_split.groups.insert(g_split.groups.begin() + gi + (before ? 0 : 1), ng);
+        } else {
+            size_t pi = it - g.slots.begin();
+            float half = g.sizes[pi] / 2;
+            g.sizes[pi] = half;
+            size_t ins = pi + (before ? 0 : 1);
+            g.slots.insert(g.slots.begin() + ins, n);
+            g.sizes.insert(g.sizes.begin() + ins, half);
+        }
+        break;
+    }
+    SplitNormalize(g_split);
+    g_config.layout = L"dual";
+    return n;
+}
+
+// Split the focused pane: the new pane opens the same folder and takes the focus
+static void SplitActive(int dir) {
+    if (g_tabs.empty()) return;
+    if (DualMode() && SplitCount(g_split) >= kMaxPanes) { SetStatus(L"Four panes is the most: close one first (Ctrl+Shift+W)"); return; }
+    Tab& tb = TB();
+    if (dir < 0) {
+        // right when the pane is wider than it is tall, otherwise below
+        const D2D1_RECT_F& r = tb.pane[tb.active].rcPane;
+        dir = (r.right - r.left) >= (r.bottom - r.top) * 1.2f || r.right <= r.left ? 1 : 3;
+    }
+    std::wstring folder = tb.pane[tb.active].path;
+    int src = tb.active;
+    int slot = SplitInsert(tb.active, dir);
+    if (slot < 0) return;
+    if (src != tb.active) src = tb.active;   // (moved to slot 0 when starting from one pane)
+    ResetPane(tb.pane[slot], folder, &tb.pane[src]);
+    tb.active = slot;
+    SplitChanged();
+}
+
+// Close pane `k` (its folder stays remembered off screen); one pane left turns the split off
+static void SplitClose(int k) {
+    int n = SplitCount(g_split);
+    if (!DualMode() || n < 2 || k < 0 || k >= n) return;
+    auto order = VisibleSlots();
+    auto pos = std::find(order.begin(), order.end(), k);
+    int heir = pos == order.begin() ? order[1] : *(pos - 1);
+    for (auto& g : g_split.groups) {
+        auto it = std::find(g.slots.begin(), g.slots.end(), k);
+        if (it == g.slots.end()) continue;
+        size_t i = it - g.slots.begin();
+        g.slots.erase(it);
+        g.sizes.erase(g.sizes.begin() + i);
+    }
+    for (auto& g : g_split.groups) for (int& sl : g.slots) if (sl > k) --sl;
+    int heirNew = heir > k ? heir - 1 : heir;
+    for (auto& tb : g_tabs) {
+        int a = tb.active;
+        for (int j = k; j < n - 1; ++j) std::swap(tb.pane[j], tb.pane[j + 1]);   // the closed pane goes off screen
+        tb.active = a == k ? heirNew : a > k ? a - 1 : a;
+    }
+    SplitNormalize(g_split);
+    if (SplitCount(g_split) < 2) {
+        g_config.layout = L"single";
+        g_split = SplitDefault();          // Ctrl+\ brings back two side by side
+        for (auto& tb : g_tabs) tb.compare = false;
+    }
+    SplitChanged();
+}
+
+// Choose a whole arrangement (View > Split screen). New panes open the focused folder.
+static void SplitApply(const SplitLayout& L) {
+    if (g_tabs.empty()) return;
+    Tab& tb = TB();
+    int before = DualMode() ? SplitCount(g_split) : 1;
+    if (!DualMode() && tb.active != 0) { std::swap(tb.pane[tb.active], tb.pane[0]); tb.active = 0; }
+    std::wstring folder = T().path;
+    g_split = L;
+    SplitNormalize(g_split);
+    g_config.layout = L"dual";
+    int n = SplitCount(g_split);
+    for (int i = std::max(before, 2); i < n; ++i)   // panes never shown yet open the focused folder
+        if (!tb.pane[i].loaded && !tb.pane[i].loading) ResetPane(tb.pane[i], folder);
+    SplitChanged();
+}
+
+static void SetSplitOn(bool on) {
+    if (on == DualMode()) return;
+    g_config.layout = on ? L"dual" : L"single";
+    if (!on) for (auto& tb : g_tabs) tb.compare = false;
+    SplitChanged();
+}
+static void EnsureSplit() { SetSplitOn(true); }
+
+static SessionTab TabState(const Tab& t) {
+    SessionTab st{t.pane[0].path, t.pane[1].path, t.active, t.locked, t.color};
+    for (auto& p : t.pane) st.panes.push_back(p.path);
+    return st;
+}
 
 static void CloseTab(int i) {
     if (i < 0 || i >= (int)g_tabs.size()) return;
@@ -956,7 +1308,7 @@ static void ReopenClosedTab() {
     if (g_closedTabs.empty()) return;
     SessionTab st = g_closedTabs.back();
     g_closedTabs.pop_back();
-    int at = AddTab(st.left, true, g_active + 1, &st.right, st.activePane);
+    int at = AddTab(st.left, true, g_active + 1, &st.right, st.activePane, &st.panes);
     g_tabs[at].color = st.color;
 }
 
@@ -1073,12 +1425,14 @@ static void TearOffTab(int i) {
     if (i < 0 || i >= (int)g_tabs.size()) return;
     bool last = g_tabs.size() < 2;
     Tab& tab = g_tabs[i];
-    std::wstring left = tab.pane[0].path, right = tab.pane[1].path;
+    // the new window gets the focused folder and the one in the next pane (its own split layout decides the rest)
+    int nextSlot = tab.active + 1 < SplitCount(g_split) ? tab.active + 1 : (tab.active == 0 ? 1 : 0);
+    std::wstring left = tab.pane[tab.active].path, right = tab.pane[nextSlot].path;
     POINT pt;
     GetCursorPos(&pt);
     bool moved = false;
     if (HWND other = OtherStrataWindowAt(pt)) {
-        std::wstring payload = left + L"\x1f" + right + L"\x1f" + std::to_wstring(tab.active) + L"\x1f" + std::to_wstring(tab.color) + L"\x1f" +
+        std::wstring payload = left + L"\x1f" + right + L"\x1f" + L"0" + L"\x1f" + std::to_wstring(tab.color) + L"\x1f" +
                                (tab.locked ? L"1" : L"0");
         COPYDATASTRUCT cds{kCopyDataTabMove, (DWORD)((payload.size() + 1) * sizeof(wchar_t)), (PVOID)payload.c_str()};
         DWORD pid = 0;
@@ -1113,8 +1467,8 @@ static void TearOffTab(int i) {
         wchar_t exe[MAX_PATH];
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring cmd = QuoteArg(exe) + L" --new-window --rect=" + std::to_wstring(x) + L"," + std::to_wstring(y) + L"," + std::to_wstring(w) + L"," +
-                           std::to_wstring(h) + L" " + QuoteArg(L"--left=" + left) + L" " + QuoteArg(L"--right=" + right) + L" --pane=" +
-                           std::to_wstring(tab.active) + L" --color=" + std::to_wstring(tab.color) + (tab.locked ? L" --locked" : L"");
+                           std::to_wstring(h) + L" " + QuoteArg(L"--left=" + left) + L" " + QuoteArg(L"--right=" + right) + L" --pane=0" +
+                           L" --color=" + std::to_wstring(tab.color) + (tab.locked ? L" --locked" : L"");
         STARTUPINFOW si{sizeof(si)};
         PROCESS_INFORMATION pi{};
         if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
@@ -1286,17 +1640,95 @@ static void DoPaste(const std::wstring& destFolder) {
     if (cut) { OpenClipboard(g_hwnd); EmptyClipboard(); CloseClipboard(); }
 }
 
-// F5 / F6: copy or move the selection to the folder in the other pane
-static void TransferToOtherPane(JobKind kind) {
+// Where a pane sits on screen, in words ("top right", "left" …), for menus
+static std::vector<std::pair<int, D2D1_RECT_F>> PaneRects();
+static D2D1_RECT_F PanesArea();
+static std::wstring PanePlace(int slot) {
+    D2D1_RECT_F a = PanesArea(), r{};
+    bool found = false;
+    for (auto& [sl, rc] : PaneRects()) if (sl == slot) { r = rc; found = true; }
+    if (!found || a.right <= a.left || a.bottom <= a.top) return L"other";
+    float cx = ((r.left + r.right) / 2 - a.left) / (a.right - a.left), cy = ((r.top + r.bottom) / 2 - a.top) / (a.bottom - a.top);
+    bool fullW = r.right - r.left > (a.right - a.left) * 0.9f, fullH = r.bottom - r.top > (a.bottom - a.top) * 0.9f;
+    std::wstring v = fullH ? L"" : cy < 0.4f ? L"top" : cy > 0.6f ? L"bottom" : L"middle";
+    std::wstring h = fullW ? L"" : cx < 0.4f ? L"left" : cx > 0.6f ? L"right" : L"middle";
+    if (v == L"middle" && h == L"middle") return L"middle";
+    if (v.empty()) return h;
+    if (h.empty()) return v;
+    return v + L" " + h;
+}
+
+// F5 / F6: copy or move the selection to the folder in another pane (the next one on screen)
+static void TransferToPane(JobKind kind, int slot) {
     Pane& t = T();
-    Pane& o = OtherPane();
+    if (slot < 0 || slot >= kMaxPanes) return;
+    Pane& o = TB().pane[slot];
     if (DriveView(t)) return;
-    if (!DualMode()) { SetStatus(L"F5 / F6 copy and move between panes — switch to dual-pane view first"); return; }
+    if (!DualMode()) { SetStatus(L"F5 / F6 copy and move between panes: split the window first (Ctrl+\\)"); return; }
     if (o.path.empty() || o.searchActive || !o.tagFilter.empty()) { SetStatus(L"Open a folder in the other pane first"); return; }
     auto paths = SelectedPaths(t);
     if (paths.empty() && t.focus >= 0 && t.focus < (int)t.view.size()) paths.push_back(ItemPath(t, t.items[t.view[t.focus]]));
     if (paths.empty()) return;
     StartTransfer(kind, paths, o.path);
+}
+static void TransferToOtherPane(JobKind kind) { TransferToPane(kind, NeighborSlot(1)); }
+
+// ---- View > Split screen
+static bool SplitSameShape(const SplitLayout& a, const SplitLayout& b) {
+    if (a.rows != b.rows || a.groups.size() != b.groups.size()) return false;
+    for (size_t i = 0; i < a.groups.size(); ++i) if (a.groups[i].slots.size() != b.groups[i].slots.size()) return false;
+    return true;
+}
+static SplitLayout SplitPreset(int i) {
+    switch (i) {
+        case 1: return SplitMake(false, {{0}, {1}});            // two side by side
+        case 2: return SplitMake(true, {{0}, {1}});             // two stacked
+        case 3: return SplitMake(false, {{0}, {1}, {2}});       // three side by side
+        case 4: return SplitMake(false, {{0}, {1, 2}});         // one big + two stacked
+        case 5: return SplitMake(false, {{0, 2}, {1, 3}});      // 2 x 2
+        default: return SplitMake(false, {{0}, {1}, {2}, {3}}); // four side by side
+    }
+}
+constexpr UINT kSplitMenuBase = 500;   // menu ids 500..519 belong to the split screen menu
+static HMENU SplitMenu() {
+    HMENU m = CreatePopupMenu();
+    static const wchar_t* kNames[] = {L"One pane", L"Two side by side", L"Two stacked", L"Three side by side", L"One big, two stacked",
+                                      L"Four (2 \x00D7 2)", L"Four side by side"};
+    for (int i = 0; i < 7; ++i) {
+        bool on = i == 0 ? !DualMode() : DualMode() && SplitSameShape(g_split, SplitPreset(i));
+        std::wstring label = kNames[i];
+        if (i == 0) label += L"\tCtrl+\\";
+        AppendMenuW(m, MF_STRING | (on ? MF_CHECKED : 0), kSplitMenuBase + i, label.c_str());
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    bool full = DualMode() && SplitCount(g_split) >= kMaxPanes;
+    AppendMenuW(m, MF_STRING | (full ? MF_GRAYED : 0), kSplitMenuBase + 10, L"Split this pane to the right\tCtrl+Shift+\\");
+    AppendMenuW(m, MF_STRING | (full ? MF_GRAYED : 0), kSplitMenuBase + 11, L"Split this pane down");
+    AppendMenuW(m, MF_STRING | (DualMode() ? 0 : MF_GRAYED), kSplitMenuBase + 12, L"Close this pane\tCtrl+Shift+W");
+    AppendMenuW(m, MF_STRING | (DualMode() ? 0 : MF_GRAYED), kSplitMenuBase + 13, L"Make panes the same size");
+    return m;
+}
+static bool SplitMenuCommand(UINT c) {
+    if (c < kSplitMenuBase || c >= kSplitMenuBase + 20) return false;
+    int i = (int)(c - kSplitMenuBase);
+    if (i == 0) SetSplitOn(false);
+    else if (i >= 1 && i <= 6) SplitApply(SplitPreset(i));
+    else if (i == 10) SplitActive(1);
+    else if (i == 11) SplitActive(3);
+    else if (i == 12) SplitClose(TB().active);
+    else if (i == 13) {
+        for (auto& g : g_split.groups) { g.size = 1; for (float& f : g.sizes) f = 1; }
+        SplitNormalize(g_split);
+        SplitChanged();
+    }
+    return true;
+}
+static void SplitMenuAt(POINT pt) {
+    HMENU m = SplitMenu();
+    UINT c = ThemedMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g_hwnd);
+    DestroyMenu(m);
+    SplitMenuCommand(c);
+    Redraw();
 }
 
 static void DoDelete(bool permanent) {
@@ -2153,7 +2585,8 @@ static void CommandClicked(int id) {
             AppendMenuW(m, MF_STRING | (t.viewMode == ViewGrid ? MF_CHECKED : 0), 2, L"Large icons (grid)\tCtrl+Shift+G");
             AppendMenuW(m, MF_STRING | (t.viewMode == ViewSpace ? MF_CHECKED : 0), 3, L"What's using space\tCtrl+Shift+S");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(m, MF_STRING | (DualMode() ? MF_CHECKED : 0), 4, L"Dual pane\tCtrl+\\");
+            HMENU split = SplitMenu();
+            AppendMenuW(m, MF_POPUP | (DualMode() ? MF_CHECKED : 0), (UINT_PTR)split, L"Split screen");
             AppendMenuW(m, MF_STRING | (g_config.showPreview ? MF_CHECKED : 0), 5, L"Preview panel\tCtrl+P");
             AppendMenuW(m, MF_STRING | (g_config.showSidebar ? MF_CHECKED : 0), 6, L"Sidebar\tCtrl+B");
             AppendMenuW(m, MF_STRING | (g_config.showStatusBar ? MF_CHECKED : 0), 7, L"Status bar");
@@ -2167,6 +2600,7 @@ static void CommandClicked(int id) {
             UINT c = ThemedMenu(m, TPM_RETURNCMD | TPM_LEFTBUTTON, pt.x, pt.y, g_hwnd);
             DestroyMenu(m);
             auto rebuildAll = [] { for (auto& tb_ : g_tabs) for (auto& pn : tb_.pane) BuildView(pn); };
+            if (SplitMenuCommand(c)) break;
             switch (c) {
                 case 1:
                     if (t.viewMode == ViewSpace) ToggleSpace();
@@ -2941,33 +3375,267 @@ static float PreviewW() {
     return k < 0.002f ? 0.0f : std::min(g_config.previewWidth, g_W * 0.45f) * k;
 }
 
+// Where the panes go (between the sidebar, the preview, the command bar and the status bar)
+static D2D1_RECT_F PanesArea() { return R(SidebarW(), ChromeTop(), g_W - PreviewW(), g_H - StatusH()); }
+
+constexpr float kPaneGap = 6;   // the divider between two panes
+namespace {
+struct SplitDiv { int idx; bool vertical; D2D1_RECT_F rc; };   // idx: i = between groups i, i+1; 100+g*10+j inside group g
+struct SplitGeom {
+    std::vector<std::pair<int, D2D1_RECT_F>> panes;   // (slot, rect)
+    std::vector<SplitDiv> divs;
+    float majorLen = 0;
+    std::vector<float> minorLen;
+};
+}  // namespace
+static SplitGeom SplitGeometry(const D2D1_RECT_F& a) {
+    SplitGeom g;
+    bool cols = !g_split.rows;
+    float M0 = cols ? a.left : a.top, M1 = cols ? a.right : a.bottom;
+    float m0 = cols ? a.top : a.left, m1 = cols ? a.bottom : a.right;
+    int G = (int)g_split.groups.size();
+    g.majorLen = std::max(0.0f, (M1 - M0) - kPaneGap * (G - 1));
+    float pos = M0;
+    for (int gi = 0; gi < G; ++gi) {
+        const SplitGroup& grp = g_split.groups[gi];
+        float g0 = pos, g1 = gi == G - 1 ? M1 : std::floor(pos + g.majorLen * grp.size);
+        int n = (int)grp.slots.size();
+        float len = std::max(0.0f, (m1 - m0) - kPaneGap * (n - 1));
+        g.minorLen.push_back(len);
+        float p2 = m0;
+        for (int j = 0; j < n; ++j) {
+            float n0 = p2, n1 = j == n - 1 ? m1 : std::floor(p2 + len * grp.sizes[j]);
+            g.panes.push_back({grp.slots[j], cols ? R(g0, n0, g1, n1) : R(n0, g0, n1, g1)});
+            if (j < n - 1) g.divs.push_back({100 + gi * 10 + j, !cols, cols ? R(g0, n1, g1, n1 + kPaneGap) : R(n1, g0, n1 + kPaneGap, g1)});
+            p2 = n1 + kPaneGap;
+        }
+        if (gi < G - 1) g.divs.push_back({gi, cols, cols ? R(g1, m0, g1 + kPaneGap, m1) : R(m0, g1, m1, g1 + kPaneGap)});
+        pos = g1 + kPaneGap;
+    }
+    return g;
+}
+// The rect of each pane on screen
+static std::vector<std::pair<int, D2D1_RECT_F>> PaneRects() {
+    D2D1_RECT_F a = PanesArea();
+    if (!DualMode()) return {{TB().active, a}};
+    return SplitGeometry(a).panes;
+}
+
+static float PaneCaptionH() { return PaneCount() >= 3 ? 28.0f : 0.0f; }
+
+// With three or four panes each one gets a slim title (its folder, and a button to close the pane)
+static void PaintPaneCaption(int slot, const D2D1_RECT_F& r, bool active) {
+    const Pane& t = TB().pane[slot];
+    g_cv.Fill(r, SidebarColor());
+    if (active) g_cv.Fill(r, Alpha(g_theme.accent, 0.08f));
+    AddZone(ZPaneCaption, slot, r, slot);
+    float cy = (r.top + r.bottom) / 2;
+    if (t.path.empty()) g_cv.Glyph(0xE7F8, g_fIconSmall, R(r.left + 8, cy - 8, r.left + 26, cy + 8), g_theme.accent);
+    else DrawItemIcon(FolderIconIndex(), r.left + 10, cy, 16);
+    D2D1_RECT_F cr = R(r.right - 28, cy - 11, r.right - 6, cy + 11);
+    g_cv.Text(PaneTitle(t), active ? g_fUiSemi : g_fUi, R(r.left + 32, r.top, cr.left - 4, r.bottom), active ? g_theme.text : g_theme.subtext);
+    AddZone(ZPaneClose, slot, cr, slot);
+    if (Hot(ZPaneClose, slot)) g_cv.FillRound(cr, 5, g_theme.hover);
+    if (active || Hot(ZPaneCaption, slot) || Hot(ZPaneClose, slot)) g_cv.Glyph(0xE711, g_fIconSmall, cr, g_theme.subtext);
+}
+
+static Anim g_aBar[3];        // the active pane's accent bar: its left, top and right edges
+static int g_barSlot = -1;
+static int g_barPanes = 0;
+
 static void PaintPanes() {
-    float left = SidebarW(), top = ChromeTop(), bottom = g_H - StatusH();
-    float right = g_W - PreviewW();
+    D2D1_RECT_F area = PanesArea();
+    float right = area.right, top = area.top, bottom = area.bottom;
     Tab& tb = TB();
+    for (int i = 0; i < kMaxPanes; ++i)
+        if (!SlotVisible(i)) tb.pane[i].rcPane = tb.pane[i].rcList = tb.pane[i].rcHeader = R(0, 0, 0, 0);
     if (!DualMode()) {
-        Pane& p = tb.pane[tb.active];
-        PaintPane(p, tb.active, R(left, top, right, bottom), true);
-        tb.pane[1 - tb.active].rcPane = tb.pane[1 - tb.active].rcList = tb.pane[1 - tb.active].rcHeader = R(0, 0, 0, 0);
+        PaintPane(tb.pane[tb.active], tb.active, area, true);
     } else {
-        float mid = left + (right - left) * g_config.paneRatio;
-        PaintPane(tb.pane[0], 0, R(left, top, mid - 3, bottom), tb.active == 0);
-        PaintPane(tb.pane[1], 1, R(mid + 3, top, right, bottom), tb.active == 1);
-        D2D1_RECT_F split = R(mid - 3, top, mid + 3, bottom);
-        g_cv.Fill(split, SidebarColor());
-        AddZone(ZPaneSplitter, -1, split);
-        g_cv.Fill(R(mid - 0.5f, top, mid + 0.5f, bottom), Hot(ZPaneSplitter) || g_drag == Drag::PaneSplit ? Alpha(g_theme.accent, 0.7f) : g_theme.divider);
-        // the active pane's accent bar slides across when you switch panes
-        g_aPaneBar.Target((float)tb.active, 180);
-        float k = g_aPaneBar.Value();
-        const D2D1_RECT_F& a = tb.pane[0].rcPane;
-        const D2D1_RECT_F& b = tb.pane[1].rcPane;
-        g_cv.Fill(R(a.left + (b.left - a.left) * k, top, a.right + (b.right - a.right) * k, top + 2), g_theme.accent);
+        SplitGeom geo = SplitGeometry(area);
+        float cap = PaneCaptionH();
+        for (auto& [slot, rc] : geo.panes) {
+            bool act = tb.active == slot;
+            D2D1_RECT_F body = rc;
+            if (cap > 0) {
+                PaintPaneCaption(slot, R(rc.left, rc.top, rc.right, rc.top + cap), act);
+                body.top += cap;
+            }
+            PaintPane(tb.pane[slot], slot, body, act);
+        }
+        bool dragging = g_drag == Drag::PaneSplit;
+        for (auto& d : geo.divs) {
+            ZoneKind k = d.vertical ? ZPaneSplitter : ZPaneSplitterH;
+            g_cv.Fill(d.rc, SidebarColor());
+            AddZone(k, d.idx, d.rc);
+            bool hot = Hot(k, d.idx) || (dragging && g_dragIdx == d.idx);
+            D2D1_COLOR_F c = hot ? Alpha(g_theme.accent, 0.7f) : g_theme.divider;
+            float cx = (d.rc.left + d.rc.right) / 2, cy = (d.rc.top + d.rc.bottom) / 2;
+            if (d.vertical) g_cv.Fill(R(cx - 0.5f, d.rc.top, cx + 0.5f, d.rc.bottom), c);
+            else g_cv.Fill(R(d.rc.left, cy - 0.5f, d.rc.right, cy + 0.5f), c);
+        }
+        // the active pane's accent bar along its top edge slides over when you switch panes
+        D2D1_RECT_F ar{};
+        for (auto& [slot, rc] : geo.panes) if (slot == tb.active) ar = rc;
+        int n = SplitCount(g_split);
+        bool settled = g_aBar[0].Value() == g_aBar[0].to && g_aBar[1].Value() == g_aBar[1].to && g_aBar[2].Value() == g_aBar[2].to;
+        if (g_barPanes == n && g_barSlot >= 0 && g_barSlot != tb.active) {
+            g_aBar[0].Target(ar.left, 180);
+            g_aBar[1].Target(ar.top, 180);
+            g_aBar[2].Target(ar.right, 180);
+        } else if (g_barPanes != n || g_barSlot < 0 || settled) {   // (resizing, dragging a divider: follow at once)
+            g_aBar[0].Jump(ar.left);
+            g_aBar[1].Jump(ar.top);
+            g_aBar[2].Jump(ar.right);
+        }
+        g_barSlot = tb.active;
+        g_barPanes = n;
+        float bt = g_aBar[1].Value();
+        g_cv.Fill(R(g_aBar[0].Value(), bt, g_aBar[2].Value(), bt + 2), g_theme.accent);
+    }
+    // a tab being dragged onto the panes: show where it will go
+    if (g_splitDrop.on && g_splitDrop.slot >= 0) {
+        D2D1_RECT_F h = g_splitDrop.hl;
+        g_cv.FillRound(h, 6, Alpha(g_theme.accent, 0.16f));
+        g_cv.br->SetColor(Alpha(g_theme.accent, 0.85f));
+        g_rt->DrawRoundedRectangle(D2D1::RoundedRect(R(h.left + 1, h.top + 1, h.right - 1, h.bottom - 1), 6, 6), g_cv.br, 1.5f);
+        static const wchar_t* kLabel[] = {L"Split left", L"Split right", L"Split up", L"Split down", L"Open here"};
+        std::wstring label = kLabel[std::clamp(g_splitDrop.edge, 0, 4)];
+        float w = MeasureWidth(label, g_fUiSemi) + 28;
+        float cx = (h.left + h.right) / 2, cy = (h.top + h.bottom) / 2;
+        D2D1_RECT_F pill = R(cx - w / 2, cy - 16, cx + w / 2, cy + 16);
+        g_cv.FillRound(pill, 16, g_theme.accent);
+        g_cv.Text(label, g_fCenter, pill, g_theme.onAccent);
     }
     if (PreviewW() > 0) {
         if (g_ql.open) g_cv.Fill(R(right, top, g_W, bottom), SidebarColor());
         else PaintPreview(R(right, top, g_W, bottom));
     }
+}
+
+// ---- resizing panes (dragging a divider) and dropping tabs onto them
+static SplitLayout g_splitDragOrig;   // the layout when a divider drag began
+
+// Move divider `idx` by `delta` DIPs from where the drag began (or give its two panes the same size)
+static void PaneSplitSet(int idx, float delta, bool equalize) {
+    SplitLayout& L = g_split;
+    const SplitLayout& O = equalize ? g_split : g_splitDragOrig;
+    if (!SplitSameShape(L, O)) return;
+    SplitGeom geo = SplitGeometry(PanesArea());
+    float *a, *b, oa, ob, len;
+    if (idx < 100) {
+        if (idx < 0 || idx + 1 >= (int)L.groups.size()) return;
+        a = &L.groups[idx].size;
+        b = &L.groups[idx + 1].size;
+        oa = O.groups[idx].size;
+        ob = O.groups[idx + 1].size;
+        len = geo.majorLen;
+    } else {
+        int gi = (idx - 100) / 10, j = (idx - 100) % 10;
+        if (gi >= (int)L.groups.size() || j + 1 >= (int)L.groups[gi].sizes.size() || gi >= (int)geo.minorLen.size()) return;
+        a = &L.groups[gi].sizes[j];
+        b = &L.groups[gi].sizes[j + 1];
+        oa = O.groups[gi].sizes[j];
+        ob = O.groups[gi].sizes[j + 1];
+        len = geo.minorLen[gi];
+    }
+    if (len < 60) return;
+    float sum = oa + ob;
+    if (equalize) {
+        *a = *b = sum / 2;
+    } else {
+        float mn = std::min(sum * 0.45f, 140.0f / len);   // a pane keeps at least ~140 DIPs
+        *a = std::clamp(oa + delta / len, mn, sum - mn);
+        *b = sum - *a;
+    }
+    if (!L.rows && L.groups.size() == 2) g_config.paneRatio = std::clamp(L.groups[0].size, 0.2f, 0.8f);   // (the old two-pane setting)
+    if (equalize) { SplitStore(); ConfigSave(); Redraw(); }
+}
+
+static int TabIndexById(int id) {
+    for (int i = 0; i < (int)g_tabs.size(); ++i) if (g_tabs[i].id == id) return i;
+    return -1;
+}
+
+// The tab is back over the tab bar (or the drag was called off): show it again
+static void TabSplitDropCancel() {
+    if (!g_splitDrop.on) return;
+    g_splitDrop = SplitDrop{};
+    if (g_dragIdx >= 0 && g_dragIdx < (int)g_tabs.size() && g_active != g_dragIdx) ActivateTab(g_dragIdx);
+}
+
+// A tab dragged over the panes: the panes show the tab you were on, and the half of a pane the tab
+// would take lights up (the middle of a pane: open it there instead). Returns false when not over the panes.
+static bool TabSplitDropUpdate(float x, float y) {
+    D2D1_RECT_F a = PanesArea();
+    bool inside = g_dragIdx >= 0 && g_dragIdx < (int)g_tabs.size() && x >= a.left && x < a.right && y >= a.top && y < a.bottom;
+    if (!inside) { TabSplitDropCancel(); return false; }
+    if (!g_splitDrop.on) {
+        int target = TabIndexById(g_dragPrevTabId);
+        if (target < 0 || target == g_dragIdx) target = g_tabs.size() < 2 ? g_dragIdx : g_dragIdx > 0 ? g_dragIdx - 1 : g_dragIdx + 1;
+        g_splitDrop.on = true;
+        if (target != g_active) ActivateTab(target);
+    }
+    bool same = g_active == g_dragIdx;
+    for (auto& [slot, rc] : PaneRects()) {
+        if (x < rc.left || x >= rc.right || y < rc.top || y >= rc.bottom) continue;
+        float w = std::max(1.0f, rc.right - rc.left), h = std::max(1.0f, rc.bottom - rc.top);
+        float fx = (x - rc.left) / w, fy = (y - rc.top) / h;
+        float d[4] = {fx, 1 - fx, fy, 1 - fy};
+        int e = (int)(std::min_element(d, d + 4) - d);
+        int edge = d[e] < 0.3f ? e : 4;
+        if (DualMode() && SplitCount(g_split) >= kMaxPanes) edge = 4;   // no room for another pane
+        g_splitDrop.slot = slot;
+        g_splitDrop.edge = edge;
+        if (same && edge == 4) { g_splitDrop.slot = -1; break; }   // (dropping a tab onto itself does nothing)
+        float mx = (rc.left + rc.right) / 2, my = (rc.top + rc.bottom) / 2;
+        switch (edge) {
+            case 0: g_splitDrop.hl = R(rc.left + 4, rc.top + 4, mx - 2, rc.bottom - 4); break;
+            case 1: g_splitDrop.hl = R(mx + 2, rc.top + 4, rc.right - 4, rc.bottom - 4); break;
+            case 2: g_splitDrop.hl = R(rc.left + 4, rc.top + 4, rc.right - 4, my - 2); break;
+            case 3: g_splitDrop.hl = R(rc.left + 4, my + 2, rc.right - 4, rc.bottom - 4); break;
+            default: g_splitDrop.hl = R(rc.left + 8, rc.top + 8, rc.right - 8, rc.bottom - 8); break;
+        }
+        break;
+    }
+    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    return true;
+}
+
+// Let go over the panes: the dragged tab's folder becomes a new pane there (or opens in that pane), and the
+// tab itself goes away since its folder now lives in the split. Dragging the only tab splits it in two.
+static void TabSplitDrop() {
+    SplitDrop d = g_splitDrop;
+    g_splitDrop = SplitDrop{};
+    int src = g_dragIdx, dst = g_active;
+    if (src < 0 || src >= (int)g_tabs.size()) return;
+    if (d.slot < 0 || d.edge < 0) { if (g_active != src) ActivateTab(src); return; }
+    bool same = src == dst;
+    int slot = d.slot;
+    if (d.edge <= 3) {
+        slot = SplitInsert(d.slot, d.edge);   // (in the tab in front, which is the drop target)
+        if (slot < 0) { ActivateTab(src); return; }
+    }
+    Tab& to = g_tabs[dst];
+    std::wstring title;
+    if (same) {
+        ResetPane(to.pane[slot], to.pane[to.active].path, &to.pane[to.active]);
+        title = PaneTitle(to.pane[slot]);
+    } else {
+        Tab& from = g_tabs[src];
+        to.pane[slot] = std::move(from.pane[from.active]);
+        to.pane[slot].shownAt = GetTickCount();
+        title = PaneTitle(to.pane[slot]);
+        if (from.compare) CompareCancel(from.id);
+        g_tabs.erase(g_tabs.begin() + src);
+        if (dst > src) --dst;
+    }
+    g_active = dst;
+    g_tabs[dst].active = slot;
+    g_dragIdx = -1;
+    SplitChanged();
+    SetStatus(d.edge <= 3 ? title + L" opened in a new pane   ·   Ctrl+Shift+W closes a pane   ·   drag a divider to resize"
+                          : title + L" opened in this pane");
 }
 
 // ============================================================ status bar
@@ -3338,8 +4006,8 @@ static void TabMenu(int idx, POINT pt) {
         case 1: AddTab(g_tabs[idx].pane[g_tabs[idx].active].path, true, idx + 1); break;
         case 2: {
             SessionTab st = TabState(g_tabs[idx]);
-            int at = AddTab(st.left, true, idx + 1, &st.right, st.activePane);
-            for (int p = 0; p < 2; ++p) { g_tabs[at].pane[p].back = g_tabs[idx].pane[p].back; g_tabs[at].pane[p].fwd = g_tabs[idx].pane[p].fwd; }
+            int at = AddTab(st.left, true, idx + 1, &st.right, st.activePane, &st.panes);
+            for (int p = 0; p < kMaxPanes; ++p) { g_tabs[at].pane[p].back = g_tabs[idx].pane[p].back; g_tabs[at].pane[p].fwd = g_tabs[idx].pane[p].fwd; }
             break;
         }
         case 3: CloseTab(idx); break;
@@ -3369,7 +4037,7 @@ static void AppMenu(POINT pt) {
     HMENU m = CreatePopupMenu();
     HMENU view = CreatePopupMenu(), look = CreatePopupMenu();
     // View ▸
-    AppendMenuW(view, MF_STRING | (DualMode() ? MF_CHECKED : 0), 30, L"Dual pane\tCtrl+\\");
+    AppendMenuW(view, MF_POPUP | (DualMode() ? MF_CHECKED : 0), (UINT_PTR)SplitMenu(), L"Split screen");
     AppendMenuW(view, MF_STRING | (T().viewMode == ViewGrid ? MF_CHECKED : 0), 31, L"Grid view\tCtrl+Shift+G");
     AppendMenuW(view, MF_STRING | (T().viewMode == ViewSpace ? MF_CHECKED : 0), 34, L"Space view\tCtrl+Shift+S");
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
@@ -3438,6 +4106,7 @@ static void AppMenu(POINT pt) {
     DestroyMenu(m);
     if (cmd >= 100 && cmd < 100 + (UINT)kThemePresetCount) { g_config.theme = kThemePresets[cmd - 100].id; ConfigSave(); ApplyTheme(); return; }
     if (cmd >= 200 && cmd < 203) { g_config.backdrop = backs[cmd - 200]; ConfigSave(); ApplyTheme(); return; }
+    if (SplitMenuCommand(cmd)) { Redraw(); return; }
     switch (cmd) {
         case 1: AddTab(T().path, true, g_active + 1); break;
         case 2: ReopenClosedTab(); break;
@@ -3525,8 +4194,9 @@ static void OverflowMenu(POINT pt) {
 // ============================================================ compare folders, zips, duplicates, terminal + actions
 // ---- Compare (dual pane, Ctrl+Shift+D): mark what is only on one side, newer, older or different
 static void ComputeCompare(Tab& tb) {
-    for (auto& p : tb.pane) {
-        p.comparing = tb.compare;
+    for (int i = 0; i < kMaxPanes; ++i) {
+        Pane& p = tb.pane[i];
+        p.comparing = tb.compare && i < 2;   // compare looks at the first two panes
         for (auto& it : p.items) it.cmp = CmpNone;
     }
     if (!tb.compare || !CompareReady(tb)) {
@@ -3588,7 +4258,7 @@ static void OnCompare(CompareCheck* c) {
 static void ToggleCompare() {
     Tab& tb = TB();
     if (!tb.compare) {
-        if (!DualMode()) { SetStatus(L"Compare works on the two panes: switch to dual pane first (Ctrl+\\)"); return; }
+        if (!DualMode()) { SetStatus(L"Compare works on two panes: split the window first (Ctrl+\\)"); return; }
         if (!PlainFolder(tb.pane[0]) || !PlainFolder(tb.pane[1])) { SetStatus(L"Open a folder on each side first, then compare them"); return; }
         if (_wcsicmp(tb.pane[0].path.c_str(), tb.pane[1].path.c_str()) == 0) { SetStatus(L"Both panes show the same folder: open another one on one side"); return; }
     }
@@ -3609,8 +4279,9 @@ static void SetCompareOption(bool contents, bool value) {
 static void CopyDifferences() {
     Tab& tb = TB();
     if (!tb.compare || !CompareReady(tb)) { SetStatus(L"Compare the two folders first (Ctrl+Shift+D)"); return; }
-    Pane& a = T();
-    Pane& o = OtherPane();
+    int ai = tb.active < 2 ? tb.active : 0;   // compare pairs the first two panes; the focused one of them is the source
+    Pane& a = tb.pane[ai];
+    Pane& o = tb.pane[1 - ai];
     bool anySel = SelectedCount(a) > 0;
     std::vector<std::pair<std::wstring, std::wstring>> pairs;
     size_t added = 0, updated = 0, skipped = 0;
@@ -3874,7 +4545,8 @@ static void ToolsMenu(POINT pt) {
     bool anyArchive = false;
     for (auto& p : SelectionOrFocus(t)) anyArchive |= !IsDirectory(p) && IsArchiveFile(p);
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING | (tb.compare ? MF_CHECKED : 0) | (DualMode() || tb.compare ? 0 : MF_GRAYED), 1, L"Compare the two panes\tCtrl+Shift+D");
+    AppendMenuW(m, MF_STRING | (tb.compare ? MF_CHECKED : 0) | (DualMode() || tb.compare ? 0 : MF_GRAYED), 1,
+                PaneCount() > 2 ? L"Compare the first two panes\tCtrl+Shift+D" : L"Compare the two panes\tCtrl+Shift+D");
     AppendMenuW(m, MF_STRING | (tb.compare ? 0 : MF_GRAYED), 2, L"Copy new and newer to the other side");
     AppendMenuW(m, MF_STRING | (tb.compare ? 0 : MF_GRAYED), 3, L"Select differences");
     AppendMenuW(m, MF_STRING | (g_config.compareOnlyDiffs ? MF_CHECKED : 0), 4, L"Show only differences");
@@ -3935,7 +4607,8 @@ namespace {  // file-local type (keeps it from clashing with same-named types in
 enum ItemCmd { IC_OpenLocation = 20, IC_OtherPane = 21, IC_CalcSize = 22, IC_SaveSearch = 23, IC_CopyToOther = 24, IC_MoveToOther = 25,
                IC_Extract = 26, IC_TagNone = 40, IC_TagFirst = 41, IC_OpenTab = 1, IC_Pin, IC_CopyPath, IC_Terminal, IC_NewFolder, IC_NewText, IC_Paste, IC_Refresh, IC_Props,
                IC_SelectAll, IC_OpenWith, IC_Space = 27, IC_Changed = 28, IC_FocusMenu = 29, IC_TerminalAdmin = 30, IC_Zip = 31,
-               IC_ExtractOther = 32, IC_Dupes = 33, IC_Compare = 34, IC_CopyDiffs = 35, IC_ActionFirst = 300 };
+               IC_ExtractOther = 32, IC_Dupes = 33, IC_Compare = 34, IC_CopyDiffs = 35, IC_CopyToSlot = 200, IC_MoveToSlot = 210,
+               IC_ActionFirst = 300 };
 }  // namespace
 
 static void ListContextMenu(POINT screenPt, bool onItem) {
@@ -3982,7 +4655,19 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
             for (int i = 0; i < (int)g_config.actions.size() && i < 50; ++i)
                 extra.push_back({IC_ActionFirst + i, (g_config.actions[i].name.empty() ? L"Action " + std::to_wstring(i + 1) : g_config.actions[i].name) +
                                                      (i < 9 ? L"\tCtrl+Alt+" + std::to_wstring(i + 1) : L"")});
-        if (DualMode() && !OtherPane().path.empty() && !OtherPane().searchActive && OtherPane().tagFilter.empty()) {
+        if (PaneCount() >= 3) {
+            // three or four panes: name each one it can go to
+            int next = NeighborSlot(1);
+            for (int pass = 0; pass < 2; ++pass)
+                for (int sl : VisibleSlots()) {
+                    const Pane& o = TB().pane[sl];
+                    if (sl == TB().active || o.path.empty() || o.searchActive || !o.tagFilter.empty()) continue;
+                    if (pass == 1 && inArchive) continue;
+                    std::wstring label = (pass == 0 ? L"Copy to the " : L"Move to the ") + PanePlace(sl) + L" pane (" + PaneTitle(o) + L")";
+                    if (sl == next) label += pass == 0 ? L"\tF5" : L"\tF6";
+                    extra.push_back({(pass == 0 ? IC_CopyToSlot : IC_MoveToSlot) + sl, label});
+                }
+        } else if (DualMode() && !OtherPane().path.empty() && !OtherPane().searchActive && OtherPane().tagFilter.empty()) {
             extra.push_back({IC_CopyToOther, L"Copy to other pane\tF5"});
             if (!inArchive) extra.push_back({IC_MoveToOther, L"Move to other pane\tF6"});
         }
@@ -4029,6 +4714,8 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
             case IC_Dupes: Navigate(T(), paths[0]); StartDupes(T()); break;
             default:
                 if (result >= IC_ActionFirst && result < IC_ActionFirst + (int)g_config.actions.size()) { RunAction(result - IC_ActionFirst); break; }
+                if (result >= IC_CopyToSlot && result < IC_CopyToSlot + kMaxPanes) { TransferToPane(JobKind::Copy, result - IC_CopyToSlot); break; }
+                if (result >= IC_MoveToSlot && result < IC_MoveToSlot + kMaxPanes) { TransferToPane(JobKind::Move, result - IC_MoveToSlot); break; }
                 if (result == IC_TagNone) { for (auto& p2 : paths) TagSet(p2, L""); }
                 else if (result >= IC_TagFirst && result < IC_TagFirst + (int)g_config.tags.size()) {
                     for (auto& p2 : paths) TagSet(p2, g_config.tags[result - IC_TagFirst].id);
@@ -4057,7 +4744,8 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
         AppendMenuW(m, MF_STRING, IC_ActionFirst + i, ((g_config.actions[i].name.empty() ? L"Action " + std::to_wstring(i + 1) : g_config.actions[i].name) +
                                                         (i < 9 ? L"\tCtrl+Alt+" + std::to_wstring(i + 1) : L"")).c_str());
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    if (DualMode()) AppendMenuW(m, MF_STRING | (TB().compare ? MF_CHECKED : 0), IC_Compare, L"Compare the two panes\tCtrl+Shift+D");
+    if (DualMode()) AppendMenuW(m, MF_STRING | (TB().compare ? MF_CHECKED : 0), IC_Compare,
+                                  PaneCount() > 2 ? L"Compare the first two panes\tCtrl+Shift+D" : L"Compare the two panes\tCtrl+Shift+D");
     if (TB().compare && t.comparing) AppendMenuW(m, MF_STRING, IC_CopyDiffs, L"Copy new and newer to the other side");
     AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_Dupes, L"Find duplicates here\tCtrl+Shift+U");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -4411,7 +5099,7 @@ static void JumpGo(int i, int mode) {   // mode 0: here, 1: new tab, 2: other pa
     std::wstring path = g_jump.hits[i].path;
     JumpClose();
     if (mode == 1) OpenFolderInNewTab(path, true);
-    else if (mode == 2) { if (!DualMode()) { g_config.layout = L"dual"; ConfigSave(); } SetActivePane(1 - TB().active); Navigate(T(), path); }
+    else if (mode == 2) { EnsureSplit(); SetActivePane(NeighborSlot(1)); Navigate(T(), path); }
     else Navigate(T(), path);
 }
 static bool JumpKey(UINT vk) {
@@ -4438,7 +5126,8 @@ static bool GlobalShortcut(UINT vk, bool ctrl, bool shift, bool alt) {
     if (ctrl && !alt) {
         switch (vk) {
             case 'T': if (shift) ReopenClosedTab(); else AddTab(t.path, true, g_active + 1); return true;
-            case 'W': case VK_F4: CloseTab(g_active); return true;
+            case 'W': if (shift && DualMode()) { SplitClose(TB().active); return true; } CloseTab(g_active); return true;
+            case VK_F4: CloseTab(g_active); return true;
             case VK_TAB: ActivateTab((g_active + (shift ? -1 : 1) + (int)g_tabs.size()) % (int)g_tabs.size()); return true;
             case VK_PRIOR: ActivateTab((g_active - 1 + (int)g_tabs.size()) % (int)g_tabs.size()); return true;
             case VK_NEXT: ActivateTab((g_active + 1) % (int)g_tabs.size()); return true;
@@ -4454,7 +5143,7 @@ static bool GlobalShortcut(UINT vk, bool ctrl, bool shift, bool alt) {
             case 'S': if (shift) { ToggleSpace(); return true; } break;
             case 'P': TogglePreview(); return true;
             case 'B': g_config.showSidebar = !g_config.showSidebar; ConfigSave(); Redraw(); return true;
-            case VK_OEM_5: ToggleDual(); return true;          // Ctrl+backslash
+            case VK_OEM_5: if (shift) SplitActive(-1); else ToggleDual(); return true;   // Ctrl+backslash (Ctrl+Shift+\\ splits the pane)
             case VK_OEM_COMMA: OpenSettings(-1); return true;  // Ctrl+,
             case 'J': g_queueOpen = !g_queueOpen; g_queueTouched = true; Redraw(); return true;
             case 'D': if (shift) { ToggleCompare(); return true; } break;
@@ -4575,8 +5264,8 @@ static void OnKeyDown(UINT vk) {
         case VK_NEXT: MoveFocus(t, cur + page, shift, ctrl); return;
         case VK_PRIOR: MoveFocus(t, cur - page, shift, ctrl); return;
         case VK_TAB:
-            // Tab switches the active pane (dual-pane mode)
-            if (DualMode() && !ctrl && !alt) { SetActivePane(1 - TB().active); }
+            // Tab / Shift+Tab move to the next / previous pane (split screen)
+            if (DualMode() && !ctrl && !alt) { SetActivePane(NeighborSlot(shift ? -1 : 1)); }
             return;
         case VK_F5: TransferToOtherPane(JobKind::Copy); return;
         case VK_F6: TransferToOtherPane(JobKind::Move); return;
@@ -4643,6 +5332,7 @@ static void UpdateHover(float x, float y) {
 static void SetCursorFor(ZoneKind k) {
     LPCWSTR c = IDC_ARROW;
     if (k == ZSideSplitter || k == ZHeaderDiv || k == ZPaneSplitter || k == ZPreviewSplitter) c = IDC_SIZEWE;
+    else if (k == ZPaneSplitterH) c = IDC_SIZENS;
     else if (k == ZSearch || (k == ZPathBox && g_focus == Focus::Path)) c = IDC_IBEAM;
     SetCursor(LoadCursorW(nullptr, c));
 }
@@ -4697,6 +5387,8 @@ static void OnLButtonDown(float x, float y, bool dbl) {
 
     switch (z.kind) {
         case ZTab:
+            g_dragPrevTabId = g_tabs[g_active].id;
+            g_splitDrop = SplitDrop{};
             ActivateTab(z.idx);
             g_drag = Drag::Tab;
             g_dragIdx = z.idx;
@@ -4717,10 +5409,22 @@ static void OnLButtonDown(float x, float y, bool dbl) {
             g_dragIdx = z.idx;
             if (z.kind == ZQueueJobPause || z.kind == ZQueueJobCancel || z.kind == ZQueueClear) g_queueTouched = true;
             return;   // acted on in button-up
-        case ZPaneSplitter:
+        case ZPaneSplitter: case ZPaneSplitterH:
+            if (dbl) {   // double-click a divider: the two panes beside it get the same size
+                PaneSplitSet(z.idx, 0, true);
+                g_drag = Drag::None;
+                return;
+            }
             g_drag = Drag::PaneSplit;
-            g_dragOrig = g_config.paneRatio;
+            g_dragIdx = z.idx;
+            g_splitDragOrig = g_split;
             return;
+        case ZPaneCaption:
+            return;   // (the press made it the active pane)
+        case ZPaneClose:
+            g_drag = Drag::None;
+            g_dragIdx = z.idx;
+            return;   // closed in button-up
         case ZPreviewSplitter:
             g_drag = Drag::PreviewSplit;
             g_dragOrig = g_config.previewWidth;
@@ -4872,6 +5576,12 @@ static void OnMouseMove(float x, float y) {
         }
         case Drag::Tab: {
             if (!g_dragMoved) return;
+            // over the panes: split there (or open it in that pane)
+            if (TabSplitDropUpdate(x, y)) {
+                if (g_tabTearing) { g_tabTearing = false; TabGhostHide(); }
+                Redraw();
+                return;
+            }
             // pulled well off the tab bar (and not the only tab): it's becoming its own window
             bool off = y < -24 || y > kTitleH + 44 || x < -24 || x > g_W + 24;
             POINT sp;
@@ -4905,8 +5615,8 @@ static void OnMouseMove(float x, float y) {
             Redraw();
             return;
         case Drag::PaneSplit: {
-            float left = SidebarW(), right = g_W - PreviewW();
-            if (right - left > 100) g_config.paneRatio = std::clamp(g_dragOrig + (x - g_dragStartX) / (right - left), 0.2f, 0.8f);
+            bool horizontalBar = g_dragIdx >= 100 ? !g_split.rows : g_split.rows;
+            PaneSplitSet(g_dragIdx, horizontalBar ? y - g_dragStartY : x - g_dragStartX, false);
             Redraw();
             return;
         }
@@ -4966,7 +5676,9 @@ static void OnLButtonUp(float x, float y) {
     KillTimer(g_hwnd, TIMER_MARQUEE);
     if (GetCapture() == g_hwnd) ReleaseCapture();
     Pane& t = T();
-    if (was == Drag::Splitter || was == Drag::Column || was == Drag::PaneSplit || was == Drag::PreviewSplit) { ConfigSave(); Redraw(); return; }
+    if (was == Drag::PaneSplit) { SplitStore(); ConfigSave(); Redraw(); return; }
+    if (was == Drag::Splitter || was == Drag::Column || was == Drag::PreviewSplit) { ConfigSave(); Redraw(); return; }
+    if (was == Drag::Tab && g_splitDrop.on) { TabSplitDrop(); Redraw(); return; }
     if (was == Drag::Tab && g_tabTearing) {
         g_tabTearing = false;
         TabGhostHide();
@@ -5003,6 +5715,7 @@ static void OnLButtonUp(float x, float y) {
     bool ctrl = GetKeyState(VK_CONTROL) < 0;
     switch (z.kind) {
         case ZTabClose: CloseTab(z.idx); break;
+        case ZPaneClose: SplitClose(z.idx); break;
         case ZNewTab: AddTab(t.path, true, g_active + 1); break;
         case ZCapMin: ShowWindow(g_hwnd, SW_MINIMIZE); break;
         case ZCapMax: ShowWindow(g_hwnd, IsZoomed(g_hwnd) ? SW_RESTORE : SW_MAXIMIZE); break;
@@ -5053,8 +5766,12 @@ static void OnLButtonUp(float x, float y) {
         case ZViewSwitch:
             if (z.idx == 3) { ToggleSpace(); break; }
             if (t.viewMode == ViewSpace) { t.spaceSticky = false; t.viewMode = ViewList; }
-            if (z.idx == 0) { g_config.layout = L"dual"; if (t.viewMode == ViewGrid) { t.viewMode = ViewList; SaveFolderView(t); } }
-            else if (z.idx == 1) { g_config.layout = L"single"; if (t.viewMode == ViewGrid) { t.viewMode = ViewList; SaveFolderView(t); } }
+            if (z.idx == 0 || z.idx == 1) {
+                if (t.viewMode == ViewGrid) { t.viewMode = ViewList; SaveFolderView(t); }
+                BuildView(t);
+                SetSplitOn(z.idx == 0);
+                break;
+            }
             else { t.viewMode = t.viewMode == ViewGrid ? ViewList : ViewGrid; SaveFolderView(t); EnsureVisible(t, t.focus); }
             BuildView(t);
             ConfigSave();
@@ -5100,6 +5817,7 @@ static void OnMiddleClick(float x, float y) {
     Pane& t = T();
     switch (z.kind) {
         case ZTab: case ZTabClose: CloseTab(z.idx); break;
+        case ZPaneCaption: case ZPaneClose: SplitClose(z.idx); break;
         case ZSidePin: OpenFolderInNewTab(g_config.pins[z.idx].path, false); break;
         case ZSideDrive: OpenFolderInNewTab(g_drives[z.idx].root, false); break;
         case ZSideThisPC: OpenFolderInNewTab(L"", false); break;
@@ -5123,6 +5841,7 @@ static void OnRightClick(float x, float y) {
     Pane& t = T();
     switch (z.kind) {
         case ZTab: case ZTabClose: TabMenu(z.idx, pt); break;
+        case ZPaneCaption: case ZPaneClose: case ZPaneSplitter: case ZPaneSplitterH: SplitMenuAt(pt); break;
         case ZSidePin: case ZSideDrive: case ZSideTag: case ZSideSaved: case ZSideRecent: case ZSideSection: SidebarMenu(z.kind, z.idx, pt); break;
         case ZHeader: case ZHeaderDiv: HeaderMenu(pt); break;
         case ZList: {
@@ -5661,7 +6380,7 @@ static void PreviewButton(int idx) {
         else { std::wstring target; if (!OpenItem(g_hwnd, g_pv.path, &target)) Navigate(T(), target); }
     } else if (idx == 1) {
         std::wstring folder = g_pv.isDir ? g_pv.path : PathParent(g_pv.path);
-        if (!DualMode()) { g_config.layout = L"dual"; ConfigSave(); }
+        EnsureSplit();
         Navigate(OtherPane(), folder, true, g_pv.isDir ? L"" : PathLeaf(g_pv.path));
         WatchActive();
     } else if (idx == 2) {
@@ -6174,12 +6893,12 @@ static void PlayChime(bool problem) {
 
 // ============================================================ toggles, updates, saved searches
 static void ToggleDual() {
-    g_config.layout = DualMode() ? L"single" : L"dual";
-    ConfigSave();
-    if (!DualMode())   // comparing needs both panes
+    bool on = !DualMode();
+    if (!on)   // comparing needs both panes
         for (auto& tb : g_tabs) if (tb.compare) { tb.compare = false; ComputeCompare(tb); }
-    WatchActive();
-    Redraw();
+    SetSplitOn(on);
+    SetStatus(on ? L"Split screen   ·   Tab moves between panes   ·   Ctrl+Shift+\\ splits again   ·   View \x25B8 Split screen for more layouts"
+                 : L"One pane   ·   Ctrl+\\ brings the split back");
 }
 
 static void ToggleGrid() {
@@ -6337,6 +7056,11 @@ void AppSettingsChanged() {
     ApplyTheme();
     IndexApplySettings();
     for (auto& tb_ : g_tabs) for (auto& pn : tb_.pane) if (pn.loaded) BuildView(pn);
+    // the layout card may have turned the split on or off
+    if (DualMode())
+        for (auto& tb_ : g_tabs) if (tb_.active >= PaneCount()) { std::swap(tb_.pane[tb_.active], tb_.pane[0]); tb_.active = 0; }
+    if (!DualMode()) for (auto& tb_ : g_tabs) if (tb_.compare) { tb_.compare = false; ComputeCompare(tb_); }
+    if (!g_tabs.empty()) LoadShownPanes(TB());
     WatchActive();
     if (g_config.keepInTray || StartWithWindowsEnabled()) TrayAdd(g_hwnd); else TrayRemove();
     PreviewRefresh(true);
@@ -6529,6 +7253,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CAPTURECHANGED:
             if ((HWND)lp != hwnd && g_drag != Drag::None) {
                 if (g_drag == Drag::Splitter || g_drag == Drag::Column) ConfigSave();
+                if (g_drag == Drag::PaneSplit) { SplitStore(); ConfigSave(); }
+                if (g_drag == Drag::Tab) TabSplitDropCancel();
                 g_drag = Drag::None;
                 Redraw();
             }
@@ -6536,6 +7262,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
             if (msg == WM_SYSKEYDOWN && wp == VK_F4) { PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0; }   // no WS_SYSMENU, so do Alt+F4 ourselves
+            if (wp == VK_ESCAPE && g_drag == Drag::Tab) {   // Esc calls off a tab drag (split / new window)
+                g_drag = Drag::None;
+                TabSplitDropCancel();
+                if (g_tabTearing) { g_tabTearing = false; TabGhostHide(); }
+                if (GetCapture() == hwnd) ReleaseCapture();
+                Redraw();
+                return 0;
+            }
             if (msg == WM_SYSKEYDOWN && wp == VK_SPACE) {   // Alt+Space system menu (also no WS_SYSMENU)
                 RECT wr;
                 GetWindowRect(hwnd, &wr);
@@ -6620,10 +7354,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 case TIMER_REFRESH:
-                case TIMER_REFRESH1: {
+                case TIMER_REFRESH1:
+                case TIMER_REFRESH2:
+                case TIMER_REFRESH3: {
                     KillTimer(hwnd, wp);
                     if (g_tabs.empty()) return 0;
-                    Pane& p = TB().pane[wp == TIMER_REFRESH1 ? 1 : 0];
+                    int slot = 0;
+                    for (int k = 0; k < kMaxPanes; ++k) if (RefreshTimer(k) == wp) slot = k;
+                    if (!SlotVisible(slot)) return 0;
+                    Pane& p = TB().pane[slot];
                     if (!(g_focus == Focus::Rename && &p == &T()) && !p.searchActive && p.tagFilter.empty()) Load(p, true);
                     return 0;
                 }
@@ -6680,7 +7419,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_STRATA_COMPARE: OnCompare(reinterpret_cast<CompareCheck*>(lp)); return 0;
         case WM_STRATA_DUPES: OnDupes(reinterpret_cast<DupesBatch*>(lp)); return 0;
         case WM_STRATA_DIRCHANGED:
-            if ((uint64_t)wp == WatchGeneration((int)lp)) SetTimer(hwnd, lp ? TIMER_REFRESH1 : TIMER_REFRESH, 350, nullptr);
+            if ((uint64_t)wp == WatchGeneration((int)lp)) SetTimer(hwnd, RefreshTimer((int)lp), 350, nullptr);
             return 0;
         case WM_DEVICECHANGE:
             if (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE) ListDrivesAsync(hwnd);
@@ -6702,7 +7441,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 for (size_t b; (b = all.find(L'\x1f', a)) != std::wstring::npos; a = b + 1) f.push_back(all.substr(a, b - a));
                 f.push_back(all.substr(a));
                 if (f.size() < 5) return FALSE;
-                int at = AddTab(f[0], true, (int)g_tabs.size(), &f[1], _wtoi(f[2].c_str()) & 1);
+                int at = AddTab(f[0], true, (int)g_tabs.size(), &f[1], std::clamp(_wtoi(f[2].c_str()), 0, kMaxPanes - 1));
                 g_tabs[at].color = (uint32_t)wcstoul(f[3].c_str(), nullptr, 10);
                 g_tabs[at].locked = f[4] == L"1";
                 ShowMainWindow();
@@ -6860,6 +7599,7 @@ HWND MainCreate(HINSTANCE inst, const std::vector<std::wstring>& openPaths, bool
     DragDropRegister(g_hwnd, dh);
 
     // tabs: restored session, then anything passed on the command line
+    SplitLoad();
     if (g_secondary) {
         int at = AddTab(g_newWin.left, false, -1, &g_newWin.right, g_newWin.pane);
         g_tabs[at].color = g_newWin.color;
@@ -6869,7 +7609,9 @@ HWND MainCreate(HINSTANCE inst, const std::vector<std::wstring>& openPaths, bool
         for (auto& st : g_config.session) {
             std::wstring l = st.left.empty() || IsDirectory(st.left) || !ArchiveOf(st.left).empty() ? st.left : L"";
             std::wstring r2 = st.right.empty() || IsDirectory(st.right) || !ArchiveOf(st.right).empty() ? st.right : L"";
-            int at = AddTab(l, false, -1, &r2, st.activePane);
+            std::vector<std::wstring> all = st.panes;
+            for (auto& x : all) if (!(x.empty() || IsDirectory(x) || !ArchiveOf(x).empty())) x = l;
+            int at = AddTab(l, false, -1, &r2, st.activePane, all.empty() ? nullptr : &all);
             g_tabs[at].locked = st.locked;
             g_tabs[at].color = st.color;
             g_tabs[at].born = 0;
