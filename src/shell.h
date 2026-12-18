@@ -45,14 +45,16 @@ bool ExtractToTemp(HWND owner, const std::wstring& path, std::wstring& out);
 void ContextMenuSeen(std::vector<std::wstring>& out);
 
 // ---- context menu
-// Shows the Windows context menu for the given items with Strata's own entries on top.
-// `extra` lists (id, label) pairs; id 0 is a separator. Returns the chosen extra id (>0),
-// 0 if nothing / a shell command ran, or -1 if the shell verb was intercepted via `onVerb`.
-constexpr UINT kMenuExtraBase = 0x7000;   // ids for a caller-built extra submenu: kMenuExtraBase + id
-struct MenuEntry { int id; std::wstring label; bool checked = false; bool disabled = false; };
+// The right-click menu on files: the caller builds Strata's own part (ids kMenuExtraBase + id, icons with MenuIcon /
+// MenuTile) and marks where the Windows entries go with the two slot ids below. The menu is shown themed; the
+// Windows entries Strata already offers (Open, Cut, Copy, Rename, Delete, Properties, Copy as path, …) and
+// exact repeats are left out, and the rest goes under "More options". Shift+right-click keeps every Windows
+// entry, extended ones too. Returns the chosen Strata id (>0), 0 if nothing / a shell command ran, or -1 if the
+// shell verb was intercepted via `onVerb`. Destroys `menu`.
+constexpr UINT kMenuExtraBase = 0x7000;
+constexpr UINT kMenuSlotOpenWith = kMenuExtraBase + 0xFF0;   // becomes Windows' "Open with" submenu, if there is one
+constexpr UINT kMenuSlotMore = kMenuExtraBase + 0xFF1;       // becomes "More options", if anything is left
 int ShowItemContextMenu(HWND owner, POINT screenPt, const std::wstring& folder, const std::vector<std::wstring>& paths,
-                        const std::vector<MenuEntry>& extra,
-                        const std::function<bool(const std::wstring& verb)>& onVerb,
-                        HMENU extraSubmenu = nullptr, const wchar_t* extraSubmenuLabel = nullptr);
+                        HMENU menu, const std::function<bool(const std::wstring& verb)>& onVerb);
 // Lets submenus such as "Send to" and "Open with" draw while a shell menu is open.
 bool ShellMenuHandleMessage(UINT msg, WPARAM wp, LPARAM lp, LRESULT* result);

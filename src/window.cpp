@@ -4608,13 +4608,52 @@ enum ItemCmd { IC_OpenLocation = 20, IC_OtherPane = 21, IC_CalcSize = 22, IC_Sav
                IC_Extract = 26, IC_TagNone = 40, IC_TagFirst = 41, IC_OpenTab = 1, IC_Pin, IC_CopyPath, IC_Terminal, IC_NewFolder, IC_NewText, IC_Paste, IC_Refresh, IC_Props,
                IC_SelectAll, IC_OpenWith, IC_Space = 27, IC_Changed = 28, IC_FocusMenu = 29, IC_TerminalAdmin = 30, IC_Zip = 31,
                IC_ExtractOther = 32, IC_Dupes = 33, IC_Compare = 34, IC_CopyDiffs = 35, IC_CopyToSlot = 200, IC_MoveToSlot = 210,
+               IC_Open = 180, IC_Cut, IC_Copy, IC_Rename, IC_Delete, IC_ItemProps,
                IC_ActionFirst = 300 };
 }  // namespace
+
+// Menu building blocks for the right-click menus
+static void MenuAdd(HMENU m, UINT cmd, const std::wstring& label, wchar_t glyph, bool enabled = true, bool checked = false) {
+    AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED) | (checked ? MF_CHECKED : 0), cmd, label.c_str());
+    if (glyph) MenuIcon(m, cmd, glyph);
+}
+
+// Adds a group of related entries as a submenu, or the entry itself when the group has only one (none: nothing).
+// `flatten` false keeps even a one-entry group as a submenu (e.g. Tag, whose one entry would read oddly alone).
+static void MenuGroup(HMENU parent, HMENU sub, const wchar_t* label, wchar_t glyph, bool flatten = true) {
+    int real = 0;
+    for (int i = 0, n = GetMenuItemCount(sub); i < n; ++i)
+        if (!(GetMenuState(sub, i, MF_BYPOSITION) & MF_SEPARATOR)) ++real;
+    if (real == 0) { DestroyMenu(sub); return; }
+    if (real == 1 && flatten) {
+        for (int i = 0, n = GetMenuItemCount(sub); i < n; ++i) {
+            if (GetMenuState(sub, i, MF_BYPOSITION) & MF_SEPARATOR) continue;
+            wchar_t buf[512] = {};
+            MENUITEMINFOW mi{sizeof(mi)};
+            mi.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_STRING | MIIM_DATA | MIIM_SUBMENU;
+            mi.dwTypeData = buf;
+            mi.cch = 511;
+            if (GetMenuItemInfoW(sub, i, TRUE, &mi)) {
+                RemoveMenu(sub, i, MF_BYPOSITION);
+                mi.cch = (UINT)wcslen(buf);
+                InsertMenuItemW(parent, (UINT)GetMenuItemCount(parent), TRUE, &mi);
+            }
+            break;
+        }
+        DestroyMenu(sub);
+        return;
+    }
+    AppendMenuW(parent, MF_POPUP, (UINT_PTR)sub, label);
+    MENUITEMINFOW mi{sizeof(mi)};
+    mi.fMask = MIIM_DATA;
+    mi.dwItemData = glyph;
+    SetMenuItemInfoW(parent, (UINT)GetMenuItemCount(parent) - 1, TRUE, &mi);
+}
 
 static void ListContextMenu(POINT screenPt, bool onItem) {
     Pane& t = T();
     std::vector<std::wstring> paths = onItem ? SelectedPaths(t) : std::vector<std::wstring>{};
-    std::vector<MenuEntry> extra;
+    bool openLocation = false;
     if (onItem && !paths.empty() && t.searchActive) {
         // Search results can come from many folders; the Windows menu works on items that share a folder
         std::wstring parent = PathParent(paths[0]);
@@ -4623,38 +4662,48 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
         for (auto& p : paths) if (_wcsicmp(PathParent(p).c_str(), parent.c_str()) == 0) same.push_back(p);
         if (same.size() != paths.size()) SetStatus(L"The menu applies to the selected items in " + PathLeaf(parent));
         paths = same;
-        extra.push_back({IC_OpenLocation, L"Open file location"});
+        openLocation = true;
     }
     if (onItem && !paths.empty()) {
         bool singleDir = false;
         bool inArchive = !ArchiveOf(t.path).empty();
+        bool plain = !inArchive && !DriveView(t);
         if (paths.size() == 1 && t.focus >= 0 && t.focus < (int)t.view.size()) singleDir = t.items[t.view[t.focus]].isDir();
+        auto X = [](int id) { return kMenuExtraBase + (UINT)id; };
+        HMENU m = CreatePopupMenu();
+        // the everyday four, as a row of buttons
+        AppendMenuW(m, MF_STRING | (plain ? 0 : MF_GRAYED), X(IC_Cut), L"Cu&t");
+        AppendMenuW(m, MF_STRING | (DriveView(t) ? MF_GRAYED : 0), X(IC_Copy), L"&Copy");
+        AppendMenuW(m, MF_STRING | (plain ? 0 : MF_GRAYED), X(IC_Rename), L"Rena&me");
+        AppendMenuW(m, MF_STRING | (plain ? 0 : MF_GRAYED), X(IC_Delete), L"&Delete");
+        MenuTile(m, X(IC_Cut), 0xE8C6);
+        MenuTile(m, X(IC_Copy), 0xE8C8);
+        MenuTile(m, X(IC_Rename), 0xE8AC);
+        MenuTile(m, X(IC_Delete), 0xE74D);
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        MenuAdd(m, X(IC_Open), L"&Open\tEnter", 0xE8E5);
+        SetMenuDefaultItem(m, X(IC_Open), FALSE);
+        if (openLocation) MenuAdd(m, X(IC_OpenLocation), L"Open file &location", 0xE838);   // search results
         if (singleDir) {
-            extra.push_back({IC_OpenTab, L"Open in new tab"});
-            if (DualMode()) extra.push_back({IC_OtherPane, L"Open in other pane"});
-            if (!inArchive) {
-                extra.push_back({IC_Pin, IsPinned(paths[0]) ? L"Unpin from sidebar" : L"Pin to sidebar"});
-                extra.push_back({IC_Terminal, L"Open terminal here\tCtrl+`"});
-                extra.push_back({IC_TerminalAdmin, L"Open terminal here as administrator"});
-                extra.push_back({IC_Dupes, L"Find duplicates inside"});
-                if (SizesAllowed(paths[0])) extra.push_back({IC_CalcSize, L"Calculate size"});
-                if (SizesAllowed(paths[0])) extra.push_back({IC_Space, L"Show what's using space"});
-                extra.push_back({IC_Changed, L"What changed inside…"});
-            }
+            MenuAdd(m, X(IC_OpenTab), L"Open in new ta&b\tCtrl+Enter", 0xE8A7);
+            if (DualMode()) MenuAdd(m, X(IC_OtherPane), L"Open in other pane", 0xE8A0);
         }
-        bool anyArchive = false;
-        for (auto& p : paths) anyArchive |= !IsDirectory(p) && IsArchiveFile(p);
-        if (anyArchive && !inArchive) {
-            extra.push_back({IC_Extract, L"Extract all\tCtrl+Shift+X"});
-            if (DualMode() && PlainFolder(OtherPane())) extra.push_back({IC_ExtractOther, L"Extract to other pane"});
+        AppendMenuW(m, MF_STRING, kMenuSlotOpenWith, L"Open with");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        MenuAdd(m, X(IC_CopyPath), paths.size() > 1 ? L"Copy &paths\tCtrl+Shift+C" : L"Copy &path\tCtrl+Shift+C", 0xE71B);
+        if (singleDir && !inArchive) MenuAdd(m, X(IC_Pin), IsPinned(paths[0]) ? L"Unpin from sidebar" : L"P&in to sidebar", 0xE718);
+        if (!inArchive) {
+            HMENU tagMenu = CreatePopupMenu();
+            std::wstring cur = TagOf(paths[0]);
+            for (int i = 0; i < (int)g_config.tags.size(); ++i)
+                AppendMenuW(tagMenu, MF_STRING | (cur == g_config.tags[i].id ? MF_CHECKED : 0), X(IC_TagFirst + i), g_config.tags[i].name.c_str());
+            AppendMenuW(tagMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(tagMenu, MF_STRING | (cur.empty() ? MF_GRAYED : 0), X(IC_TagNone), L"No tag");
+            MenuGroup(m, tagMenu, L"T&ag", 0xE8EC, false);
         }
-        if (!inArchive && PlainFolder(t)) extra.push_back({IC_Zip, L"Add to zip\tCtrl+Shift+A"});
-        if (TB().compare && t.comparing) extra.push_back({IC_CopyDiffs, L"Copy new and newer to the other side"});
-        if (!inArchive && !DriveView(t) && !g_config.actions.empty()) extra.push_back({0, L""});
-        if (!inArchive && !DriveView(t))
-            for (int i = 0; i < (int)g_config.actions.size() && i < 50; ++i)
-                extra.push_back({IC_ActionFirst + i, (g_config.actions[i].name.empty() ? L"Action " + std::to_wstring(i + 1) : g_config.actions[i].name) +
-                                                     (i < 9 ? L"\tCtrl+Alt+" + std::to_wstring(i + 1) : L"")});
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        // Strata's tools, a submenu each (a group with one entry shows that entry instead)
+        HMENU sendMenu = CreatePopupMenu();
         if (PaneCount() >= 3) {
             // three or four panes: name each one it can go to
             int next = NeighborSlot(1);
@@ -4665,24 +4714,48 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
                     if (pass == 1 && inArchive) continue;
                     std::wstring label = (pass == 0 ? L"Copy to the " : L"Move to the ") + PanePlace(sl) + L" pane (" + PaneTitle(o) + L")";
                     if (sl == next) label += pass == 0 ? L"\tF5" : L"\tF6";
-                    extra.push_back({(pass == 0 ? IC_CopyToSlot : IC_MoveToSlot) + sl, label});
+                    MenuAdd(sendMenu, X((pass == 0 ? IC_CopyToSlot : IC_MoveToSlot) + sl), label, 0);
                 }
         } else if (DualMode() && !OtherPane().path.empty() && !OtherPane().searchActive && OtherPane().tagFilter.empty()) {
-            extra.push_back({IC_CopyToOther, L"Copy to other pane\tF5"});
-            if (!inArchive) extra.push_back({IC_MoveToOther, L"Move to other pane\tF6"});
+            MenuAdd(sendMenu, X(IC_CopyToOther), L"Copy to other pane\tF5", 0xE8C8);
+            if (!inArchive) MenuAdd(sendMenu, X(IC_MoveToOther), L"Move to other pane\tF6", 0xE8DE);
         }
-        extra.push_back({IC_CopyPath, paths.size() > 1 ? L"Copy paths\tCtrl+Shift+C" : L"Copy path\tCtrl+Shift+C"});
-        // Tag submenu
-        HMENU tagMenu = nullptr;
-        if (!inArchive) {
-            tagMenu = CreatePopupMenu();
-            std::wstring cur = TagOf(paths[0]);
-            for (int i = 0; i < (int)g_config.tags.size(); ++i)
-                AppendMenuW(tagMenu, MF_STRING | (cur == g_config.tags[i].id ? MF_CHECKED : 0), kMenuExtraBase + IC_TagFirst + i, g_config.tags[i].name.c_str());
-            AppendMenuW(tagMenu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(tagMenu, MF_STRING | (cur.empty() ? MF_GRAYED : 0), kMenuExtraBase + IC_TagNone, L"No tag");
+        if (TB().compare && t.comparing) MenuAdd(sendMenu, X(IC_CopyDiffs), L"Copy new and newer to the other side", 0xE8AB);
+        MenuGroup(m, sendMenu, L"Copy or move to pane", 0xE8C8);
+        HMENU zipMenu = CreatePopupMenu();
+        bool anyArchive = false;
+        for (auto& p : paths) anyArchive |= !IsDirectory(p) && IsArchiveFile(p);
+        if (anyArchive && !inArchive) {
+            MenuAdd(zipMenu, X(IC_Extract), L"Extract all\tCtrl+Shift+X", 0xE8B7);
+            if (DualMode() && PlainFolder(OtherPane())) MenuAdd(zipMenu, X(IC_ExtractOther), L"Extract to other pane", 0xE8B7);
         }
-        int result = ShowItemContextMenu(g_hwnd, screenPt, t.path, paths, extra, [&](const std::wstring& verb) {
+        if (!inArchive && PlainFolder(t)) MenuAdd(zipMenu, X(IC_Zip), L"Add to &zip\tCtrl+Shift+A", 0xF012);
+        MenuGroup(m, zipMenu, L"&Zip", 0xF012);
+        HMENU analyze = CreatePopupMenu();
+        if (singleDir && !inArchive) {
+            if (SizesAllowed(paths[0])) MenuAdd(analyze, X(IC_CalcSize), L"Calculate size", 0xE9F9);
+            if (SizesAllowed(paths[0])) MenuAdd(analyze, X(IC_Space), L"Show what's using space", 0xEB05);
+            MenuAdd(analyze, X(IC_Changed), L"What changed inside\x2026", 0xE81C);
+            MenuAdd(analyze, X(IC_Dupes), L"Find duplicates inside", 0xE721);
+        }
+        MenuGroup(m, analyze, L"A&nalyze", 0xEB05);
+        HMENU term = CreatePopupMenu();
+        if (singleDir && !inArchive) {
+            MenuAdd(term, X(IC_Terminal), L"Open terminal here\tCtrl+`", 0xE756);
+            MenuAdd(term, X(IC_TerminalAdmin), L"Open terminal here as administrator", 0xE7EF);
+        }
+        if (plain && !g_config.actions.empty()) {
+            if (GetMenuItemCount(term)) AppendMenuW(term, MF_SEPARATOR, 0, nullptr);
+            for (int i = 0; i < (int)g_config.actions.size() && i < 50; ++i)
+                MenuAdd(term, X(IC_ActionFirst + i), (g_config.actions[i].name.empty() ? L"Action " + std::to_wstring(i + 1) : g_config.actions[i].name) +
+                                                        (i < 9 ? L"\tCtrl+Alt+" + std::to_wstring(i + 1) : L""), 0xE768);
+        }
+        MenuGroup(m, term, singleDir && !inArchive ? (!plain || g_config.actions.empty() ? L"T&erminal" : L"T&erminal and actions") : L"Your actions", 0xE756);
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, kMenuSlotMore, L"More options");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        MenuAdd(m, X(IC_ItemProps), L"Propertie&s\tAlt+Enter", 0xE946, !inArchive);
+        int result = ShowItemContextMenu(g_hwnd, screenPt, t.path, paths, m, [&](const std::wstring& verb) {
             if (verb == L"rename") { BeginRename(); return true; }
             if ((verb == L"open" || verb == L"explore" || verb == L"opennewwindow" || verb == L"opennewprocess") && paths.size() == 1 &&
                 IsDirectory(paths[0])) {
@@ -4693,8 +4766,14 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
             if (verb == L"pintohome") { TogglePin(paths[0]); return true; }
             if (verb == L"delete") { DoDelete(GetKeyState(VK_SHIFT) < 0); return true; }   // goes through Strata so it can be undone
             return false;
-        }, tagMenu, L"Tag");
+        });
         switch (result) {
+            case IC_Open: OpenSelection(T(), false); break;
+            case IC_Cut: DoCopyCut(true); break;
+            case IC_Copy: DoCopyCut(false); break;
+            case IC_Rename: BeginRename(); break;
+            case IC_Delete: DoDelete(GetKeyState(VK_SHIFT) < 0); break;
+            case IC_ItemProps: ShowProperties(g_hwnd, paths); break;
             case IC_OpenLocation: Navigate(T(), PathParent(paths[0]), true, PathLeaf(paths[0])); break;
             case IC_OpenTab: OpenFolderInNewTab(paths[0], true); break;
             case IC_Pin: TogglePin(paths[0]); break;
@@ -4732,53 +4811,49 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
     HMENU newMenu = CreatePopupMenu();
     AppendMenuW(newMenu, MF_STRING, IC_NewFolder, L"Folder\tCtrl+Shift+N");
     AppendMenuW(newMenu, MF_STRING, IC_NewText, L"Text document");
-    AppendMenuW(m, MF_POPUP | (real ? 0 : MF_GRAYED), (UINT_PTR)newMenu, L"New");
-    AppendMenuW(m, MF_STRING | (real && ClipboardHasFiles() ? 0 : MF_GRAYED), IC_Paste, L"Paste\tCtrl+V");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, IC_Refresh, L"Refresh\tF5");
-    AppendMenuW(m, MF_STRING | (t.view.empty() ? MF_GRAYED : 0), IC_SelectAll, L"Select all\tCtrl+A");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_Terminal, L"Open terminal here\tCtrl+`");
-    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_TerminalAdmin, L"Open terminal here as administrator");
-    for (int i = 0; real && i < (int)g_config.actions.size() && i < 50; ++i)
-        AppendMenuW(m, MF_STRING, IC_ActionFirst + i, ((g_config.actions[i].name.empty() ? L"Action " + std::to_wstring(i + 1) : g_config.actions[i].name) +
-                                                        (i < 9 ? L"\tCtrl+Alt+" + std::to_wstring(i + 1) : L"")).c_str());
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    if (DualMode()) AppendMenuW(m, MF_STRING | (TB().compare ? MF_CHECKED : 0), IC_Compare,
-                                  PaneCount() > 2 ? L"Compare the first two panes\tCtrl+Shift+D" : L"Compare the two panes\tCtrl+Shift+D");
-    if (TB().compare && t.comparing) AppendMenuW(m, MF_STRING, IC_CopyDiffs, L"Copy new and newer to the other side");
-    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_Dupes, L"Find duplicates here\tCtrl+Shift+U");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_CopyPath, L"Copy folder path");
-    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_Pin, real && IsPinned(t.path) ? L"Unpin from sidebar" : L"Pin to sidebar");
-    if (t.searchActive) AppendMenuW(m, MF_STRING, IC_SaveSearch, L"Save search to sidebar…");
-    if (real && SizesAllowed(t.path)) AppendMenuW(m, MF_STRING, IC_CalcSize, L"Recalculate folder sizes");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (t.tagFilter.empty() ? 0 : MF_GRAYED), IC_Changed, L"What changed here…\tCtrl+Shift+H");
-    AppendMenuW(m, MF_STRING | (t.viewMode == ViewSpace ? MF_CHECKED : 0), IC_Space, L"Show what's using space\tCtrl+Shift+S");
-    AppendMenuW(m, MF_STRING | (t.focusFilter.empty() ? 0 : MF_CHECKED), IC_FocusMenu, L"Focus filter…\tCtrl+Shift+F");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (real ? 0 : MF_GRAYED), IC_Props, L"Properties");
+    MenuIcon(newMenu, IC_NewFolder, 0xE8F4);
+    MenuIcon(newMenu, IC_NewText, 0xE8A5);
+    AppendMenuW(m, MF_POPUP | (real ? 0 : MF_GRAYED), (UINT_PTR)newMenu, L"&New");
     {
         MENUITEMINFOW mi{sizeof(mi)};
         mi.fMask = MIIM_DATA;
         mi.dwItemData = 0xE710;
         SetMenuItemInfoW(m, 0, TRUE, &mi);   // New ▸
     }
-    MenuIcon(newMenu, IC_NewFolder, 0xE8F4);
-    MenuIcon(newMenu, IC_NewText, 0xE8A5);
-    MenuIcon(m, IC_Paste, 0xE77F);
-    MenuIcon(m, IC_Refresh, 0xE72C);
-    MenuIcon(m, IC_SelectAll, 0xE8B3);
-    MenuIcon(m, IC_Terminal, 0xE756);
-    MenuIcon(m, IC_TerminalAdmin, 0xE7EF);
-    MenuIcon(m, IC_Compare, 0xE8AB);
-    MenuIcon(m, IC_Dupes, 0xE721);
-    MenuIcon(m, IC_CopyPath, 0xE8C8);
-    MenuIcon(m, IC_Pin, 0xE718);
-    MenuIcon(m, IC_Changed, 0xE81C);
-    MenuIcon(m, IC_FocusMenu, 0xE71C);
-    MenuIcon(m, IC_Props, 0xE946);
+    MenuAdd(m, IC_Paste, L"&Paste\tCtrl+V", 0xE77F, real && ClipboardHasFiles());
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    MenuAdd(m, IC_Refresh, L"&Refresh\tF5", 0xE72C);
+    MenuAdd(m, IC_SelectAll, L"Select &all\tCtrl+A", 0xE8B3, !t.view.empty());
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    // Strata's tools, a submenu each (a group with one entry shows that entry instead)
+    HMENU analyze = CreatePopupMenu();
+    MenuAdd(analyze, IC_Changed, L"What changed here\x2026\tCtrl+Shift+H", 0xE81C, t.tagFilter.empty());
+    MenuAdd(analyze, IC_Space, L"Show what's using space\tCtrl+Shift+S", 0xEB05, true, t.viewMode == ViewSpace);
+    MenuAdd(analyze, IC_Dupes, L"Find duplicates here\tCtrl+Shift+U", 0xE721, real);
+    if (real && SizesAllowed(t.path)) MenuAdd(analyze, IC_CalcSize, L"Recalculate folder sizes", 0xE9F9);
+    MenuGroup(m, analyze, L"A&nalyze", 0xEB05);
+    HMENU compare = CreatePopupMenu();
+    if (DualMode()) MenuAdd(compare, IC_Compare, PaneCount() > 2 ? L"Compare the first two panes\tCtrl+Shift+D" : L"Compare the two panes\tCtrl+Shift+D",
+                            0xE8AB, true, TB().compare);
+    if (TB().compare && t.comparing) MenuAdd(compare, IC_CopyDiffs, L"Copy new and newer to the other side", 0xE8C8);
+    MenuGroup(m, compare, L"&Compare", 0xE8AB);
+    HMENU term = CreatePopupMenu();
+    MenuAdd(term, IC_Terminal, L"Open terminal here\tCtrl+`", 0xE756, real);
+    MenuAdd(term, IC_TerminalAdmin, L"Open terminal here as administrator", 0xE7EF, real);
+    if (real && !g_config.actions.empty()) {
+        AppendMenuW(term, MF_SEPARATOR, 0, nullptr);
+        for (int i = 0; i < (int)g_config.actions.size() && i < 50; ++i)
+            MenuAdd(term, IC_ActionFirst + i, (g_config.actions[i].name.empty() ? L"Action " + std::to_wstring(i + 1) : g_config.actions[i].name) +
+                                                  (i < 9 ? L"\tCtrl+Alt+" + std::to_wstring(i + 1) : L""), 0xE768);
+    }
+    MenuGroup(m, term, real && !g_config.actions.empty() ? L"T&erminal and actions" : L"T&erminal", 0xE756);
+    MenuAdd(m, IC_FocusMenu, L"&Focus filter\x2026\tCtrl+Shift+F", 0xE71C, true, !t.focusFilter.empty());
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    MenuAdd(m, IC_CopyPath, L"Copy folder pa&th", 0xE71B, real);
+    MenuAdd(m, IC_Pin, real && IsPinned(t.path) ? L"Unpin from sidebar" : L"P&in to sidebar", 0xE718, real);
+    if (t.searchActive) MenuAdd(m, IC_SaveSearch, L"Save search to sidebar\x2026", 0xE734);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    MenuAdd(m, IC_Props, L"Pr&operties", 0xE946, real);
     UINT cmd = ThemedMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, g_hwnd);
     DestroyMenu(m);
     switch (cmd) {

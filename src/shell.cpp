@@ -13,6 +13,7 @@
 #include <map>
 #include <propkey.h>
 #include "config.h"
+#include "menu.h"
 
 template <class T> static void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
@@ -598,33 +599,105 @@ static void CleanShellMenu(HMENU menu, UINT firstShellPos) {
     if (seenChanged) ConfigSave();
 }
 
+static std::wstring ShellVerb(IContextMenu* cm, UINT id) {
+    if (!cm || id < kShellFirst || id > kShellLast) return L"";
+    wchar_t verb[128] = {};
+    if (FAILED(cm->GetCommandString(id - kShellFirst, GCS_VERBW, nullptr, (LPSTR)verb, (UINT)std::size(verb)))) return L"";
+    verb[std::size(verb) - 1] = 0;
+    return ToLower(verb);
+}
+
+static int PosOfCommand(HMENU m, UINT id) {
+    for (int i = 0, n = GetMenuItemCount(m); i < n; ++i)
+        if (GetMenuItemID(m, i) == id) return i;
+    return -1;
+}
+
+static void SetItemGlyph(HMENU m, int pos, wchar_t glyph) {
+    MENUITEMINFOW mi{sizeof(mi)};
+    mi.fMask = MIIM_DATA;
+    mi.dwItemData = glyph;
+    SetMenuItemInfoW(m, pos, TRUE, &mi);
+}
+
 int ShowItemContextMenu(HWND owner, POINT pt, const std::wstring& folder, const std::vector<std::wstring>& paths,
-                        const std::vector<MenuEntry>& extra,
-                        const std::function<bool(const std::wstring& verb)>& onVerb,
-                        HMENU extraSubmenu, const wchar_t* extraSubmenuLabel) {
-    HMENU menu = CreatePopupMenu();
-    UINT pos = 0;
-    for (auto& e : extra) {
-        if (e.id == 0) InsertMenuW(menu, pos++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
-        else InsertMenuW(menu, pos++, MF_BYPOSITION | MF_STRING | (e.checked ? MF_CHECKED : 0) | (e.disabled ? MF_GRAYED : 0),
-                         kExtraBase + e.id, e.label.c_str());
-    }
-    if (extraSubmenu) InsertMenuW(menu, pos++, MF_BYPOSITION | MF_POPUP, (UINT_PTR)extraSubmenu, extraSubmenuLabel);
+                        HMENU menu, const std::function<bool(const std::wstring& verb)>& onVerb) {
+    bool everything = GetKeyState(VK_SHIFT) < 0;   // Shift+right-click: every Windows entry, extended ones too
+    HMENU more = CreatePopupMenu();
+    HMENU openWith = nullptr;
+    std::wstring openWithLabel;
     IContextMenu* cm = paths.empty() ? nullptr : GetUIObject<IContextMenu>(owner, paths, IID_IContextMenu);
     if (cm) {
-        if (pos) InsertMenuW(menu, pos++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
         UINT flags = CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME;
-        if (GetKeyState(VK_SHIFT) < 0) flags |= CMF_EXTENDEDVERBS;
-        cm->QueryContextMenu(menu, pos, kShellFirst, kShellLast, flags);
+        if (everything) flags |= CMF_EXTENDEDVERBS;
+        cm->QueryContextMenu(more, 0, kShellFirst, kShellLast, flags);
         cm->QueryInterface(IID_PPV_ARGS(&g_cm3));
         if (!g_cm3) cm->QueryInterface(IID_PPV_ARGS(&g_cm2));
-        if (GetKeyState(VK_SHIFT) >= 0) CleanShellMenu(menu, pos);   // Shift+right-click shows everything
+        // Leave out what Strata's own part already has, and entries listed twice (File Locksmith, PowerRename …)
+        static const wchar_t* kCovered[] = {L"open", L"explore", L"opennewwindow", L"cut", L"copy", L"delete", L"rename",
+                                            L"properties", L"pintohome", L"copyaspath"};
+        UINT def = GetMenuDefaultItem(more, FALSE, 0);
+        bool wantOpenWith = PosOfCommand(menu, kMenuSlotOpenWith) >= 0;
+        std::set<std::wstring> seen;
+        for (int i = 0; i < GetMenuItemCount(more);) {
+            wchar_t buf[256] = {};
+            MENUITEMINFOW mi{sizeof(mi)};
+            mi.fMask = MIIM_FTYPE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING;
+            mi.dwTypeData = buf;
+            mi.cch = 255;
+            if (!GetMenuItemInfoW(more, i, TRUE, &mi) || (mi.fType & MFT_SEPARATOR)) { ++i; continue; }
+            std::wstring label = CleanLabel(buf);
+            std::wstring key = ToLower(label);
+            if (wantOpenWith && !openWith && mi.hSubMenu && key.rfind(L"open with", 0) == 0) {
+                // "Open with ▸" moves up beside Open
+                openWith = mi.hSubMenu;
+                openWithLabel = label;
+                RemoveMenu(more, i, MF_BYPOSITION);
+                continue;
+            }
+            std::wstring verb = mi.hSubMenu ? L"" : ShellVerb(cm, mi.wID);
+            bool drop = !mi.hSubMenu && def != (UINT)-1 && mi.wID == def;   // the default (Open) is Strata's Open
+            for (auto* v : kCovered) if (verb == v) drop = true;
+            if (!drop && !everything && !key.empty() && !seen.insert(key).second) drop = true;
+            if (drop) DeleteMenu(more, i, MF_BYPOSITION);
+            else ++i;
+        }
+        if (!everything) CleanShellMenu(more, 0);
+        // tidy separators the removals left behind
+        bool prevSep = true;
+        for (int i = 0; i < GetMenuItemCount(more);) {
+            bool sep = (GetMenuState(more, i, MF_BYPOSITION) & MF_SEPARATOR) != 0;
+            if (sep && prevSep) { DeleteMenu(more, i, MF_BYPOSITION); continue; }
+            prevSep = sep;
+            ++i;
+        }
+        int n = GetMenuItemCount(more);
+        if (n > 0 && (GetMenuState(more, n - 1, MF_BYPOSITION) & MF_SEPARATOR)) DeleteMenu(more, n - 1, MF_BYPOSITION);
     }
-    // Remove a leading/trailing separator the shell may leave
-    int count = GetMenuItemCount(menu);
-    if (count > 0 && (GetMenuState(menu, count - 1, MF_BYPOSITION) & MF_SEPARATOR)) DeleteMenu(menu, count - 1, MF_BYPOSITION);
+    MenuHost host;
+    host.handler = [](UINT msg, WPARAM wp, LPARAM lp, LRESULT* r) { return ShellMenuHandleMessage(msg, wp, lp, r); };
+    int pos = PosOfCommand(menu, kMenuSlotOpenWith);
+    if (pos >= 0) {
+        DeleteMenu(menu, pos, MF_BYPOSITION);
+        if (openWith) {
+            InsertMenuW(menu, pos, MF_BYPOSITION | MF_POPUP, (UINT_PTR)openWith, openWithLabel.c_str());
+            SetItemGlyph(menu, pos, 0xE7AC);
+            host.foreign.push_back(openWith);
+            openWith = nullptr;
+        }
+    }
+    if (openWith) DestroyMenu(openWith);
+    pos = PosOfCommand(menu, kMenuSlotMore);
+    if (pos >= 0) DeleteMenu(menu, pos, MF_BYPOSITION);
+    if (pos >= 0 && GetMenuItemCount(more) > 0) {
+        InsertMenuW(menu, pos, MF_BYPOSITION | MF_POPUP, (UINT_PTR)more, L"Mo&re options");
+        SetItemGlyph(menu, pos, 0xE712);
+        host.foreign.push_back(more);
+    } else {
+        DestroyMenu(more);
+    }
 
-    UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, owner, nullptr);
+    UINT cmd = ThemedMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, owner, nullptr, &host);
     Rel(g_cm3);
     Rel(g_cm2);
     int result = 0;

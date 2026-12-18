@@ -95,7 +95,7 @@ Strata is **C++17 + Win32 + Direct2D/DirectWrite**, the same stack as Foyer, cro
   The file list is custom-drawn and virtualized (only visible rows are drawn), so a folder with 100,000
   files scrolls as smoothly as one with 10.
 - **Shell integration:** the real Windows APIs are called directly — `IContextMenu` for the right-click
-  menu (including Send to, Open with, 7-Zip and other extensions), `IFileOperation` for copy/move/delete
+  menu (including Send to, Open with, 7-Zip and other extensions, drawn in Strata's theme under More options), `IFileOperation` for copy/move/delete
   (Recycle Bin, conflict dialogs, Windows undo), the system image list for icons, and the OLE clipboard
   so cut/copy/paste interoperates with File Explorer. Thumbnails and drag-and-drop use the same COM APIs.
 - **Matches the suite:** Foyer's theme engine (`gfx.cpp`), JSON settings, logging, and portable-mode

@@ -172,8 +172,8 @@ static void BuildGeneral(std::vector<Ctl>& v) {
     v.push_back(Toggle(L"Remember each folder's view", L"Sort order and list / grid view are remembered per folder.",
                        [] { return g_config.rememberFolderViews; }, [](bool b) { g_config.rememberFolderViews = b; Changed(); }));
     v.push_back(Header(L"Right-click menu"));
-    v.push_back(Info(L"Turn off entries you never use. These are the Windows and app entries Strata has seen in your right-click menus. "
-                     L"Shift+right-click always shows the full menu."));
+    v.push_back(Info(L"Turn off entries you never use. These are the Windows and app entries Strata has seen under More options in your "
+                     L"right-click menus. Shift+right-click always shows all of them, Windows' extended ones too."));
     if (g_config.seenMenuItems.empty()) v.push_back(Info(L"Right-click a few files first and the entries will show up here."));
     std::vector<std::wstring> items = g_config.seenMenuItems;
     std::sort(items.begin(), items.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });

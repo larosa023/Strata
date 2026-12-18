@@ -1,9 +1,11 @@
-## Strata 0.5.0
+## Strata 0.5.1
 
-- **Split screen, up to four folders in one window.** Dual pane grew into a real split: two side by side, two stacked, three across, one big pane with two stacked beside it, or a 2 × 2 grid. Pick a layout from View ▾ → **Split screen**, or the ⋯ menu → View.
-- **Drag a tab onto the folders to split.** Drop it on the left, right, top or bottom edge of a pane to open it there as a new pane, or in the middle of a pane to open it in that pane. Esc calls the drag off, and dropping it outside the window still gives it its own window.
-- **Resize panes** by dragging the dividers between them. Double-click a divider to make the two panes the same size.
-- **Keys:** **Ctrl+\\** turns the split on and off, **Ctrl+Shift+\\** splits the pane you're in, **Ctrl+Shift+W** closes it, and **Tab** / **Shift+Tab** move between panes.
-- With three or four panes, each pane shows its folder name at the top with a ✕ to close it, and right-clicking an item offers **Copy to** and **Move to** for each of the other panes. **F5** / **F6** send the selection to the next pane.
-- Your layout, divider positions and every pane's folder are remembered between runs.
-- **Compare** (Ctrl+Shift+D) works on the first two panes.
+- **A shorter right-click menu.** Every option is still there, just not all at once. On a file or folder you now see:
+  - a row of buttons for **Cut, Copy, Rename and Delete**
+  - **Open**, **Open in new tab**, **Open with ▸** and **Copy path**, **Pin to sidebar** and **Tag ▸**
+  - Strata's tools grouped into a few submenus: **Copy or move to pane ▸**, **Zip ▸**, **Analyze ▸** (size, what's using space, what changed, duplicates) and **Terminal ▸** (with your own actions)
+  - **More options ▸** with everything Windows and your apps add (WinRAR, VLC, Git, Defender, Send to …)
+  - **Properties**
+- Entries Windows listed twice (File Locksmith, PowerRename …) and ones Strata already has (Copy as path, Pin to Quick access, Cut, Copy, …) are left out of More options. **Shift+right-click** still shows every Windows entry there, extended ones too.
+- **The menu matches your theme now,** light or dark, with the same colors, font and rounded corners as the rest of Strata, and the Windows entries keep their app icons.
+- The empty-space menu is shorter the same way: **Analyze ▸**, **Compare ▸** and **Terminal ▸** gather what used to be a long list.
