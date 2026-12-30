@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace gfx {
 
@@ -84,6 +85,9 @@ LayoutMap s_cur, s_prev;
 TextKey s_probe;
 DWORD s_uiThread = 0;
 constexpr size_t kLayoutsPerGeneration = 512;   // about two screens of text
+// Text is kept only once it has been drawn twice in the same place and size: text that moves or
+// resizes every frame (a pane springing open) would only fill the cache with layouts never used again.
+std::unordered_set<size_t> s_seenOnce;
 }  // namespace
 
 static void ReleaseLayouts(LayoutMap& m) {
@@ -96,6 +100,7 @@ void TextCacheClear() {
     ReleaseLayouts(s_cur);
     ReleaseLayouts(s_prev);
     s_measured.clear();
+    s_seenOnce.clear();
 }
 
 // A layout for `s` in a w x h box (not AddRef'd: the cache owns it). nullptr = lay it out yourself.
@@ -115,6 +120,11 @@ static IDWriteTextLayout* CachedLayout(const wchar_t* s, UINT32 n, IDWriteTextFo
         lay = old->second;
         s_prev.erase(old);
     } else {
+        size_t hash = TextKeyHash()(s_probe);
+        if (s_seenOnce.insert(hash).second) {   // first time: draw it the plain way
+            if (s_seenOnce.size() > 4096) { s_seenOnce.clear(); s_seenOnce.insert(hash); }
+            return nullptr;
+        }
         dw->CreateTextLayout(s, n, f, w, h, &lay);
         if (!lay) return nullptr;
     }
