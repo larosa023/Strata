@@ -411,6 +411,7 @@ static void Redraw() { if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE); }
 // ============================================================ animation
 // Small eased transitions (panels, tabs, the active pane, overlays, newly opened folders).
 // Settings > Layout > Animations: none / fast / smooth; Windows' "Animation effects" off turns them off too.
+constexpr UINT_PTR TIMER_TRIM = 43;   // 3 s after the last frame: give back the text kept between frames
 static bool g_drivesStale = false;   // the drive list's minute refresh was skipped while hidden
 constexpr UINT_PTR TIMER_ANIM = 14;
 static DWORD g_animUntil = 0;
@@ -4284,6 +4285,7 @@ static void Paint() {
     }
     HRESULT hr = g_rt->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) { DiscardDevice(); Redraw(); }
+    SetTimer(g_hwnd, TIMER_TRIM, 3000, nullptr);   // restarts with every frame
 }
 
 // ============================================================ hit testing
@@ -8373,6 +8375,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (wp == TIMER_HEALTHY) { KillTimer(hwnd, TIMER_HEALTHY); AutoUpdateOnStarted(); return 0; }
+            if (wp == TIMER_TRIM) {   // nothing has been drawn for a few seconds
+                KillTimer(hwnd, TIMER_TRIM);
+                gfx::TextCacheClear();
+                HeapCompact(GetProcessHeap(), 0);
+                return 0;
+            }
             switch (wp) {
                 case TIMER_PREVIEW: KillTimer(hwnd, TIMER_PREVIEW); ShowHandlerNow(); return 0;
                 case TIMER_QUEUECLOSE:
