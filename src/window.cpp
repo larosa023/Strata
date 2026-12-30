@@ -3432,8 +3432,8 @@ static void PaintPane(Pane& t, int paneIdx, const D2D1_RECT_F& area, bool active
             float y = t.rcList.top + v * rh - t.scroll;
             // a newly opened folder: rows slide in one after another (hub: Staggered list)
             float slide = 0, rowFade = 1;
-            if (t.shownAt && v - first < 16) {
-                float k = Stagger(t.shownAt, v - first, 16, 210);
+            if (t.shownAt) {
+                float k = Stagger(t.shownAt, std::min(v - first, 15), 16, 210);
                 slide = (1 - k) * -16;
             }
             if (stackKids && stackHeadV >= 0 && v > stackHeadV && t.stackAnimAt &&

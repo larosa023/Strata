@@ -95,7 +95,7 @@ $cfg | ConvertTo-Json -Depth 5 | Set-Content -Path "$root\data\config.json" -Enc
 
 $p = Start-Process -FilePath "$root\Strata.exe" -ArgumentList "`"$demo`"" -WorkingDirectory $root -PassThru
 $h = [IntPtr]::Zero
-for ($i = 0; $i -lt 60 -and $h -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 500; $h = [W]::FindWindow('StrataMain', $null) }
+for ($i = 0; $i -lt 60 -and $h -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 500; $h = [W]::FindWindow('StrataMain', [NullString]::Value) }
 if ($h -eq [IntPtr]::Zero) { throw 'Strata did not open' }
 [void][W]::SetWindowPos($h, [IntPtr]::Zero, $wx, $wy, $ww, $wh, 0x0040)
 [void][W]::SetForegroundWindow($h)

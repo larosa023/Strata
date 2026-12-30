@@ -3,14 +3,16 @@
 A fast, modern, keyboard-first File Explorer replacement for Windows.
 Part of the larosa023 suite of lightweight Windows apps (Foyer, Faderly, Ember, Tonely, Mantel, Marq, Lumora…).
 
-**Status: v0.5.0.** Strata has:
+**Status: v0.6.0.** Strata has:
 - **split screen** with up to four folders in one window (drag a tab onto a pane to split), F5/F6, a transfer queue with undo, and batch rename
 - whole-PC search with filters and saved searches
 - folder sizes and a **Space treemap**, color tags, and **version stacking** for `rev1/rev2/rev3` files
 - **What changed since my last visit**, a **quick look carousel**, **Jump to folder**, a **focus filter**, and **locked and colored tabs**
 - **folder compare** between two panes that copies the differences across, **make zip / extract all**, a **duplicate finder**, and **open terminal here** plus your own right-click actions
 - a preview panel with Git status, and archive browsing
-- themed dialogs, animations, and transfer-finished chimes and notifications
+- a **command palette** (Ctrl+Shift+P) that runs any action by name, and a short **first-run tour**
+- themed dialogs, smooth animations (panes that spring open, rows that slide in, menus that unfold, files that dust away), and transfer-finished chimes and notifications
+- a **launch check**: every release is opened on a real Windows machine first and held back if it doesn't start
 - a built-in updater, installer or portable mode, and an optional default file manager mode
 
 ---
@@ -44,6 +46,7 @@ Command line: `Strata.exe "D:\Projects"` opens a folder in a new tab · `--tray`
 |---|---|
 | **Panes** | **Tab** / Shift+Tab move between panes · **F5** copy / **F6** move the selection to the next pane · Ctrl+\\ split / single · Ctrl+Shift+G grid · **Ctrl+Shift+S Space view** · Ctrl+P preview panel · Ctrl+B sidebar |
 | **Split screen** | Up to four folders in one window: side by side, stacked, three across, one big with two stacked, or 2 × 2 (View ▾ → **Split screen**). **Drag a tab onto a pane's edge** to split it there, or onto its middle to open it in that pane. Each pane has a header with its folder and an **×** to close it (middle-click works too), and the tab lists every folder in the split. **Ctrl+Shift+\\** splits the pane you're in, **Ctrl+Shift+W** closes it, drag a divider to resize (double-click to even it out). Layout and folders are remembered |
+| **Command palette** | **Ctrl+Shift+P** opens one box for every action: type part of what you want ("split", "zip", "hidden", "theme") and press Enter. Each row shows the action's shortcut, so it doubles as a list of keys. It's also in the ⋯ menu |
 | **Jump** | **Ctrl+G** opens a fuzzy search over the folders you use, most frequent and recent first. Type "smi bid" for `D:\Bids\2026\Smith Library`. Enter goes there, Ctrl+Enter opens a new tab, Shift+Enter uses the other pane |
 | **Quick look** | **Space** opens a big preview; **← →** flip through the folder; Enter opens the file; Space or Esc closes |
 | **Focus** | **Ctrl+Shift+F** shows only PDFs, drawings, Office files, images, recent changes, a tag, or the same type as the selection. The filter stays while you browse; Esc or the chip's ✕ shows everything again |
@@ -61,6 +64,7 @@ Command line: `Strata.exe "D:\Projects"` opens a folder in a new tab · `--tray`
 | **Tags** | Right-click → Tag. Click a tag in the sidebar to see everything with it |
 | **Command bar** | New ▾ · Cut · Copy · Paste · Rename · Delete · Sort ▾ · View ▾ · Filter ▾ · Changed ▾ · Tools ▾ · Undo · Select all · Properties, under the toolbar like File Explorer (hide it from View ▾) |
 | **Sidebar** | Drag pins, drives, tags, saved searches or whole section headers to rearrange them. Click a header to collapse it |
+| **Help** | The first time Strata opens, a five-step tour walks through split screen, search, pins and tags, and the main keys. ⋯ → **Help → Take the tour** (or Settings → About) shows it again |
 | **Settings** | Ctrl+, opens General, Layout (including animations and version stacking), Themes, Search, Tags, File operations (including sounds and notifications), Tools (terminal, your own actions, compare), Updates and About |
 
 ### Search filters
@@ -158,6 +162,8 @@ res/                icon, manifest, version resource
 - [x] **Phase 6** — archive browsing, Git status, high contrast and text scaling, grid view
 - [x] **0.3** — version stacking, what changed since, Space view, quick look carousel, Jump to folder, focus filter, locked and colored tabs, animations, themed dialogs, transfer notifications
 - [x] **0.4** — folder compare with copy differences, make zip and extract all, duplicate finder, open terminal here and custom actions
+- [x] **0.5** — split screen with up to four panes, a shorter themed right-click menu, pane headers
+- [x] **0.6** — command palette, first-run tour, animations from the animation hub, a Windows launch check before every release
 - [ ] Next: screen-reader (UI Automation) support, a network locations section in the sidebar
 
 ## Build
@@ -167,5 +173,9 @@ On Windows with Visual Studio 2022: `cmake -S . -B build -A x64 && cmake --build
 
 Every push to `main` builds the exe in GitHub Actions; bumping `STRATA_VERSION` in `src/common.h`
 publishes a release (versions with a `-`, like `0.2.0-beta.1`, are published as pre-releases).
+Before anything is published, a **launch check** (`scripts/launch-check.ps1`) runs the new `Strata.exe` on GitHub's
+Windows machine: its window has to open, draw, take a few keys and keep answering with no error box, or the release
+is skipped. Its screenshots are saved with the run. The README clip is recorded the same way by
+`scripts/record-preview.ps1` (run the Build workflow by hand with *record_preview* ticked).
 
 Logs: `%APPDATA%\Strata\strata.log` (⋯ menu → Open settings & log folder).

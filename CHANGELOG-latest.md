@@ -1,6 +1,15 @@
-## Strata 0.5.2
+## Strata 0.6.0
 
-- **Every pane in split screen now has a header** with its folder's name and where that folder is (like `C:\Users\Anthony`), so you can tell at a glance what each side is showing. It used to appear only with three or four panes.
-- **The pane you're working in stands out:** its header is tinted in your accent color, its name is in bold, and the accent bar runs along its top. The other panes' headers are dimmer.
-- **Closing a pane is one click:** the **×** at the right end of each header is always there now, not only when you hover. Middle-click a header also closes that pane, and **Ctrl+Shift+W** still closes the one you're in. Right-click a header for the split screen layouts.
-- **The tab names every folder in the split,** for example *Downloads | GTA pics*, with a small two-pane mark in place of the folder icon. The pane you're in is the brightest name. Tabs get a little wider in split screen to fit.
+- **Command palette:** press **Ctrl+Shift+P** and type what you want to do, like *split*, *zip*, *hidden* or *theme*, then Enter. About 70 actions are in it, each with its shortcut shown beside it, so it's also an easy way to learn the keys. It's in the ⋯ menu too.
+- **A short tour the first time Strata opens:** five steps on split screen, search, pins and tags, and the keys worth knowing, with a spotlight that glides from part to part. Skip it with Esc, and see it again any time from ⋯ → **Help → Take the tour**.
+- **Smoother, livelier motion**, picked from the animation hub:
+  - split screen panes spring open when you split and close up when you close one
+  - rows slide in one after another when a folder opens, and a slow folder shows soft placeholder rows instead of a blank list
+  - right-click and ⋯ menus unfold row by row, and the highlight glides as you move
+  - deleted files dust away
+  - a little file hops between two folders in the status bar while a copy runs, progress bars glide, and the transfers card rises into place
+  - a version stack's older files slide out from under the newest
+  - **Copied path** draws a check mark
+  
+  To turn them all off, choose **Settings → Layout → Animations → None** (or turn off Windows' own *Animation effects*).
+- **Every release is now opened on Windows before it goes out:** a check starts the new Strata on a real Windows machine and holds the release back if it doesn't open, draw and respond.
