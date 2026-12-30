@@ -1,11 +1,6 @@
-## Strata 0.5.1
+## Strata 0.5.2
 
-- **A shorter right-click menu.** Every option is still there, just not all at once. On a file or folder you now see:
-  - a row of buttons for **Cut, Copy, Rename and Delete**
-  - **Open**, **Open in new tab**, **Open with ▸** and **Copy path**, **Pin to sidebar** and **Tag ▸**
-  - Strata's tools grouped into a few submenus: **Copy or move to pane ▸**, **Zip ▸**, **Analyze ▸** (size, what's using space, what changed, duplicates) and **Terminal ▸** (with your own actions)
-  - **More options ▸** with everything Windows and your apps add (WinRAR, VLC, Git, Defender, Send to …)
-  - **Properties**
-- Entries Windows listed twice (File Locksmith, PowerRename …) and ones Strata already has (Copy as path, Pin to Quick access, Cut, Copy, …) are left out of More options. **Shift+right-click** still shows every Windows entry there, extended ones too.
-- **The menu matches your theme now,** light or dark, with the same colors, font and rounded corners as the rest of Strata, and the Windows entries keep their app icons.
-- The empty-space menu is shorter the same way: **Analyze ▸**, **Compare ▸** and **Terminal ▸** gather what used to be a long list.
+- **Every pane in split screen now has a header** with its folder's name and where that folder is (like `C:\Users\Anthony`), so you can tell at a glance what each side is showing. It used to appear only with three or four panes.
+- **The pane you're working in stands out:** its header is tinted in your accent color, its name is in bold, and the accent bar runs along its top. The other panes' headers are dimmer.
+- **Closing a pane is one click:** the **×** at the right end of each header is always there now, not only when you hover. Middle-click a header also closes that pane, and **Ctrl+Shift+W** still closes the one you're in. Right-click a header for the split screen layouts.
+- **The tab names every folder in the split,** for example *Downloads | GTA pics*, with a small two-pane mark in place of the folder icon. The pane you're in is the brightest name. Tabs get a little wider in split screen to fit.

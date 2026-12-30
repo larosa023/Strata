@@ -2015,7 +2015,49 @@ static void TabGeometry(float& left, float& tabW) {
     left = TabsLeft();
     float right = g_W - 3 * kCapW - 44 - UpdatePillW();
     float avail = std::max(60.0f, right - left);
-    tabW = std::clamp(avail / std::max<size_t>(1, g_tabs.size()), 56.0f, 220.0f);
+    tabW = std::clamp(avail / std::max<size_t>(1, g_tabs.size()), 56.0f, DualMode() ? 280.0f : 220.0f);   // (split tabs name every pane)
+}
+
+// A tab's title in split screen: each pane's folder in screen order, split by a thin bar; the pane you're in is brightest
+static void PaintTabSplitLabel(const Tab& tab, const D2D1_RECT_F& r, bool act, D2D1_COLOR_F textC) {
+    const float kSep = 11;
+    auto slots = VisibleSlots();
+    size_t n = slots.size();
+    std::vector<std::wstring> names(n);
+    std::vector<float> w(n);
+    for (size_t j = 0; j < n; ++j) {
+        names[j] = PaneTitle(tab.pane[slots[j]]);
+        w[j] = MeasureWidth(names[j], act && slots[j] == tab.active ? g_fUiSemi : g_fUi) + 2;
+    }
+    // too long for the tab: short names keep their width, long ones share what's left (each ends in …)
+    float room = std::max(0.0f, r.right - r.left - kSep * (n - 1));
+    float total = 0;
+    for (float x : w) total += x;
+    if (total > room) {
+        std::vector<bool> fixed(n, false);
+        for (bool changed = true; changed;) {
+            changed = false;
+            float left = room;
+            size_t open = 0;
+            for (size_t j = 0; j < n; ++j) if (fixed[j]) left -= w[j]; else ++open;
+            if (!open) break;
+            float share = std::max(0.0f, left / open);
+            for (size_t j = 0; j < n; ++j)
+                if (!fixed[j] && w[j] <= share) { fixed[j] = true; changed = true; }
+            if (!changed) for (size_t j = 0; j < n; ++j) if (!fixed[j]) w[j] = share;
+        }
+    }
+    float x = r.left, cy = (r.top + r.bottom) / 2;
+    for (size_t j = 0; j < n; ++j) {
+        if (j > 0) {
+            g_cv.Fill(R(x + 5, cy - 6, x + 6, cy + 6), Alpha(g_theme.subtext, 0.6f));
+            x += kSep;
+        }
+        bool here = slots[j] == tab.active;
+        D2D1_COLOR_F base = act ? g_theme.text : textC;
+        g_cv.Text(names[j], act && here ? g_fUiSemi : g_fUi, R(x, r.top, std::min(x + w[j], r.right), r.bottom), here ? base : Alpha(base, 0.6f));
+        x += w[j];
+    }
 }
 
 static void PaintTitleBar() {
@@ -2062,9 +2104,17 @@ static void PaintTitleBar() {
         float cy = (r.top + r.bottom) / 2 - (act ? 0 : 1);
         bool showClose = !tab.locked && (act || Hot(ZTab, i) || Hot(ZTabClose, i));
         float textRight = r.right - (showClose ? 30 : tab.locked ? 26 : 10);
-        if (t.path.empty()) g_cv.Glyph(0xE7F8, g_fIcon, R(r.left + 8, cy - 8, r.left + 26, cy + 8), tab.color ? Rgb(tab.color) : g_theme.accent);
-        else DrawItemIcon(folderIcon, r.left + 10, cy, 16);
-        g_cv.Text(PaneTitle(t), act ? g_fUiSemi : g_fUi, R(r.left + 32, r.top, textRight, r.bottom - (act ? 0 : 2)), act ? g_theme.text : textC);
+        if (DualMode()) {
+            // split screen: a two-pane mark, then every pane's folder ("Downloads | GTA pics"), the one you're in brightest
+            D2D1_COLOR_F ic = tab.color ? Rgb(tab.color) : act ? g_theme.accent : g_theme.subtext;
+            g_cv.StrokeRound(R(r.left + 10, cy - 6, r.left + 17, cy + 6), 1.5f, ic, 1.2f);
+            g_cv.StrokeRound(R(r.left + 19, cy - 6, r.left + 26, cy + 6), 1.5f, ic, 1.2f);
+            PaintTabSplitLabel(tab, R(r.left + 32, r.top, textRight, r.bottom - (act ? 0 : 2)), act, textC);
+        } else {
+            if (t.path.empty()) g_cv.Glyph(0xE7F8, g_fIcon, R(r.left + 8, cy - 8, r.left + 26, cy + 8), tab.color ? Rgb(tab.color) : g_theme.accent);
+            else DrawItemIcon(folderIcon, r.left + 10, cy, 16);
+            g_cv.Text(PaneTitle(t), act ? g_fUiSemi : g_fUi, R(r.left + 32, r.top, textRight, r.bottom - (act ? 0 : 2)), act ? g_theme.text : textC);
+        }
         if (tab.locked) {
             // a small padlock where the close button would be
             float lx = r.right - 18, ly = cy;
@@ -3421,22 +3471,45 @@ static std::vector<std::pair<int, D2D1_RECT_F>> PaneRects() {
     return SplitGeometry(a).panes;
 }
 
-static float PaneCaptionH() { return PaneCount() >= 3 ? 28.0f : 0.0f; }
+static float PaneCaptionH() { return PaneCount() >= 2 ? 30.0f : 0.0f; }
 
-// With three or four panes each one gets a slim title (its folder, and a button to close the pane)
+// The folder a pane's folder sits in, as a short hint beside its name ("C:\Users\Anthony"); "" when there's nothing useful to add
+static std::wstring PaneParentHint(const Pane& t) {
+    if (t.path.size() <= 3 || t.searchActive || !t.tagFilter.empty()) return L"";
+    size_t cut = t.path.find_last_of(L"\\/");
+    if (cut == std::wstring::npos || cut == 0) return L"";
+    std::wstring parent = t.path.substr(0, cut);
+    if (parent.size() == 2 && parent[1] == L':') parent += L'\\';
+    return parent;
+}
+
+// In split screen each pane gets a slim header: its folder's name, where that folder is, and a button to close the pane.
+// The pane you're working in is tinted, with the accent bar along its top edge.
 static void PaintPaneCaption(int slot, const D2D1_RECT_F& r, bool active) {
     const Pane& t = TB().pane[slot];
+    bool hotCap = Hot(ZPaneCaption, slot), hotClose = Hot(ZPaneClose, slot);
     g_cv.Fill(r, SidebarColor());
-    if (active) g_cv.Fill(r, Alpha(g_theme.accent, 0.08f));
+    if (active) g_cv.Fill(r, Alpha(g_theme.accent, 0.12f));
+    else if (hotCap || hotClose) g_cv.Fill(r, g_theme.hover);
+    g_cv.Fill(R(r.left, r.bottom - 1, r.right, r.bottom), g_theme.divider);
     AddZone(ZPaneCaption, slot, r, slot);
     float cy = (r.top + r.bottom) / 2;
     if (t.path.empty()) g_cv.Glyph(0xE7F8, g_fIconSmall, R(r.left + 8, cy - 8, r.left + 26, cy + 8), g_theme.accent);
-    else DrawItemIcon(FolderIconIndex(), r.left + 10, cy, 16);
-    D2D1_RECT_F cr = R(r.right - 28, cy - 11, r.right - 6, cy + 11);
-    g_cv.Text(PaneTitle(t), active ? g_fUiSemi : g_fUi, R(r.left + 32, r.top, cr.left - 4, r.bottom), active ? g_theme.text : g_theme.subtext);
+    else DrawItemIcon(FolderIconIndex(), r.left + 10, cy, 16, active ? 1.0f : 0.75f);
+    D2D1_RECT_F cr = R(r.right - 30, cy - 11, r.right - 6, cy + 11);
+    float textL = r.left + 34, textR = cr.left - 6;
+    std::wstring name = PaneTitle(t);
+    IDWriteTextFormat* nf = active ? g_fUiSemi : g_fUi;
+    float nameW = std::min(MeasureWidth(name, nf) + 2, std::max(0.0f, textR - textL));
+    g_cv.Text(name, nf, R(textL, r.top, textL + nameW, r.bottom), active ? g_theme.text : g_theme.subtext);
+    std::wstring hint = PaneParentHint(t);
+    float hx = textL + nameW + 10;
+    if (!hint.empty() && textR - hx > 40)
+        g_cv.Text(hint, g_fSmall, R(hx, r.top, textR, r.bottom - 1), Alpha(g_theme.subtext, active ? 0.75f : 0.55f));
+    // close: always shown so it's easy to find; brightens under the mouse
     AddZone(ZPaneClose, slot, cr, slot);
-    if (Hot(ZPaneClose, slot)) g_cv.FillRound(cr, 5, g_theme.hover);
-    if (active || Hot(ZPaneCaption, slot) || Hot(ZPaneClose, slot)) g_cv.Glyph(0xE711, g_fIconSmall, cr, g_theme.subtext);
+    if (hotClose) g_cv.FillRound(cr, 5, Alpha(g_theme.text, 0.12f));
+    g_cv.Glyph(0xE711, g_fIconSmall, cr, hotClose ? g_theme.text : Alpha(g_theme.subtext, active || hotCap ? 0.95f : 0.7f));
 }
 
 static Anim g_aBar[3];        // the active pane's accent bar: its left, top and right edges

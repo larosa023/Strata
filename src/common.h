@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <iterator>
 
-#define STRATA_VERSION L"0.5.1"
+#define STRATA_VERSION L"0.5.2"
 #define STRATA_WNDCLASS L"StrataMain"
 
 // Messages posted to the main window
