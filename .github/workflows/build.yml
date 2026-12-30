@@ -1,11 +1,26 @@
 name: Build
 
+# Builds Strata.exe, then a launch check opens it on a real Windows machine (the GitHub Windows
+# runner): its window has to open, draw and keep answering with no error box. Only when that passes
+# is a release published. The launch check's screenshots and log are saved with the run as the
+# "launch-check" artifact.
+#
+# A release is published automatically when STRATA_VERSION in src/common.h changes on main (or when a
+# v* tag is pushed). Versions with a "-" such as 0.3.0-beta.1 are published as pre-releases (the Beta
+# update channel). Running the workflow by hand builds and checks without publishing; tick
+# "force_fail" to see the launch check stop a broken build.
+
 on:
   push:
     branches: [main]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      force_fail:
+        description: Give the launch check a broken Strata.exe (to see it block a release)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -13,6 +28,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.rel.outputs.tag }}
+      pre: ${{ steps.rel.outputs.pre }}
+      publish: ${{ steps.rel.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
 
@@ -39,11 +58,9 @@ jobs:
           name: Strata-win-x64
           path: |
             dist/Strata.exe
+            dist/Strata-win-x64.zip
             dist/SHA256SUMS.txt
 
-      # A release is published automatically when STRATA_VERSION in src/common.h
-      # changes on main (or when a v* tag is pushed). Versions with a "-" such as
-      # 0.3.0-beta.1 are published as pre-releases (the Beta update channel).
       - name: Decide release
         id: rel
         if: github.event_name == 'push'
@@ -58,17 +75,57 @@ jobs:
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "publish=false" >> "$GITHUB_OUTPUT"; echo "Release $TAG already exists"
           else
-            echo "publish=true" >> "$GITHUB_OUTPUT"; echo "Will publish $TAG"
+            echo "publish=true" >> "$GITHUB_OUTPUT"; echo "Will publish $TAG once the launch check passes"
           fi
 
+  launch-check:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Strata-win-x64
+          path: dist
+
+      - name: Break the build on purpose (force_fail)
+        if: github.event_name == 'workflow_dispatch' && inputs.force_fail
+        shell: pwsh
+        run: Set-Content -Path dist/Strata.exe -Value 'not a program' -Encoding ascii
+
+      - name: Open Strata on Windows
+        shell: pwsh
+        run: ./scripts/launch-check.ps1 -Exe dist/Strata.exe -Out launch-check
+
+      - name: Save launch check screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: launch-check
+          path: launch-check/
+          if-no-files-found: warn
+
+  # Only reached when the launch check passed
+  release:
+    needs: [build, launch-check]
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Strata-win-x64
+          path: dist
+
       - name: Release
-        if: steps.rel.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.rel.outputs.tag }}
+          tag_name: ${{ needs.build.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: Strata ${{ steps.rel.outputs.tag }}
-          prerelease: ${{ steps.rel.outputs.pre }}
+          name: Strata ${{ needs.build.outputs.tag }}
+          prerelease: ${{ needs.build.outputs.pre }}
           body_path: CHANGELOG-latest.md
           files: |
             dist/Strata-win-x64.zip
