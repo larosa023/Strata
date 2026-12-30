@@ -3,6 +3,10 @@
 A fast, modern, keyboard-first File Explorer replacement for Windows.
 Part of the larosa023 suite of lightweight Windows apps (Foyer, Faderly, Ember, Tonely, Mantel, Marq, Lumora…).
 
+![Strata on Windows: opening folders, a version stack, split screen, copying to another pane, the command palette, the right-click menu and the tour](docs/preview.gif)
+
+*Recorded from Strata 0.6.0 on a Windows machine with sample folders ([video version](docs/preview.mp4)).*
+
 **Status: v0.6.0.** Strata has:
 - **split screen** with up to four folders in one window (drag a tab onto a pane to split), F5/F6, a transfer queue with undo, and batch rename
 - whole-PC search with filters and saved searches
