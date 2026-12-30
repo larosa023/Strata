@@ -83,7 +83,7 @@ using LayoutMap = std::unordered_map<TextKey, IDWriteTextLayout*, TextKeyHash>;
 LayoutMap s_cur, s_prev;
 TextKey s_probe;
 DWORD s_uiThread = 0;
-constexpr size_t kLayoutsPerGeneration = 1024;
+constexpr size_t kLayoutsPerGeneration = 512;   // about two screens of text
 }  // namespace
 
 static void ReleaseLayouts(LayoutMap& m) {
@@ -91,9 +91,11 @@ static void ReleaseLayouts(LayoutMap& m) {
     m.clear();
 }
 
+static std::unordered_map<TextKey, float, TextKeyHash> s_measured;
 void TextCacheClear() {
     ReleaseLayouts(s_cur);
     ReleaseLayouts(s_prev);
+    s_measured.clear();
 }
 
 // A layout for `s` in a w x h box (not AddRef'd: the cache owns it). nullptr = lay it out yourself.
@@ -150,37 +152,41 @@ IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT 
     return f;
 }
 
-float MeasureWidth(const std::wstring& s, IDWriteTextFormat* f) {
-    if (!f || s.empty()) return 0;
-    DWRITE_TEXT_METRICS m{};
-    if (IDWriteTextLayout* cached = CachedLayout(s.c_str(), (UINT32)s.size(), f, 10000, 1000)) {
-        cached->GetMetrics(&m);
-        return m.widthIncludingTrailingWhitespace;
+// Measurements are kept as numbers (not layouts): the same labels are measured on every frame
+
+static float Measure(const std::wstring& s, IDWriteTextFormat* f, float w, float h, bool height) {
+    bool cacheable = (s_uiThread == 0 || GetCurrentThreadId() == s_uiThread);
+    if (cacheable) {
+        if (!s_uiThread) s_uiThread = GetCurrentThreadId();
+        s_probe.f = f;
+        s_probe.w = w;
+        s_probe.h = height ? -1.0f : -2.0f;   // which measurement
+        s_probe.s = s;
+        auto it = s_measured.find(s_probe);
+        if (it != s_measured.end()) return it->second;
     }
     IDWriteTextLayout* lay = nullptr;
-    dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, 10000, 1000, &lay);
+    dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, w, h, &lay);
     if (!lay) return 0;
+    DWRITE_TEXT_METRICS m{};
     lay->GetMetrics(&m);
     lay->Release();
-    return m.widthIncludingTrailingWhitespace;
+    float v = height ? m.height : m.widthIncludingTrailingWhitespace;
+    if (cacheable) {
+        if (s_measured.size() > 4096) s_measured.clear();
+        s_measured.emplace(s_probe, v);
+    }
+    return v;
+}
+
+float MeasureWidth(const std::wstring& s, IDWriteTextFormat* f) {
+    if (!f || s.empty()) return 0;
+    return Measure(s, f, 10000, 1000, false);
 }
 
 float MeasureHeight(const std::wstring& s, IDWriteTextFormat* f, float width) {
     if (!f || s.empty()) return 0;
-    if (width >= 0) {
-        if (IDWriteTextLayout* cached = CachedLayout(s.c_str(), (UINT32)s.size(), f, width, 100000)) {
-            DWRITE_TEXT_METRICS m{};
-            cached->GetMetrics(&m);
-            return m.height;
-        }
-    }
-    IDWriteTextLayout* lay = nullptr;
-    dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, width, 100000, &lay);
-    if (!lay) return 0;
-    DWRITE_TEXT_METRICS m{};
-    lay->GetMetrics(&m);
-    lay->Release();
-    return m.height;
+    return Measure(s, f, width, 100000, true);
 }
 
 // ---------------------------------------------------------------- theme
