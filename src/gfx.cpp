@@ -3,6 +3,8 @@
 #include "config.h"
 #include <dwmapi.h>
 #include <algorithm>
+#include <cstring>
+#include <unordered_map>
 
 namespace gfx {
 
@@ -56,8 +58,82 @@ const wchar_t* IconFont() { return s_iconFont.c_str(); }
 const wchar_t* UiFont() { return s_uiFont.c_str(); }
 const wchar_t* DisplayFont() { return s_displayFont.c_str(); }
 
+// ---------------------------------------------------------------- text layout cache
+// Two generations: layouts used recently live in s_cur; when it fills up, the older generation is
+// dropped and s_cur becomes it. Anything drawn every frame stays; anything not drawn for a while goes.
+namespace {
+struct TextKey {
+    IDWriteTextFormat* f = nullptr;
+    float w = 0, h = 0;
+    std::wstring s;
+    bool operator==(const TextKey& o) const { return f == o.f && w == o.w && h == o.h && s == o.s; }
+};
+struct TextKeyHash {
+    size_t operator()(const TextKey& k) const {
+        uint32_t a, b;
+        memcpy(&a, &k.w, 4);
+        memcpy(&b, &k.h, 4);
+        size_t h = std::hash<std::wstring>()(k.s);
+        h ^= reinterpret_cast<size_t>(k.f) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        h ^= ((size_t)a * 0x100000001B3ull) ^ ((size_t)b << 21);
+        return h;
+    }
+};
+using LayoutMap = std::unordered_map<TextKey, IDWriteTextLayout*, TextKeyHash>;
+LayoutMap s_cur, s_prev;
+TextKey s_probe;
+DWORD s_uiThread = 0;
+constexpr size_t kLayoutsPerGeneration = 1024;
+}  // namespace
+
+static void ReleaseLayouts(LayoutMap& m) {
+    for (auto& kv : m) if (kv.second) kv.second->Release();
+    m.clear();
+}
+
+void TextCacheClear() {
+    ReleaseLayouts(s_cur);
+    ReleaseLayouts(s_prev);
+}
+
+// A layout for `s` in a w x h box (not AddRef'd: the cache owns it). nullptr = lay it out yourself.
+static IDWriteTextLayout* CachedLayout(const wchar_t* s, UINT32 n, IDWriteTextFormat* f, float w, float h) {
+    if (!dw || !f || w < 0 || h < 0) return nullptr;
+    if (!s_uiThread) s_uiThread = GetCurrentThreadId();
+    if (GetCurrentThreadId() != s_uiThread) return nullptr;   // the cache belongs to the window's thread
+    s_probe.f = f;
+    s_probe.w = w;
+    s_probe.h = h;
+    s_probe.s.assign(s, n);
+    auto it = s_cur.find(s_probe);
+    if (it != s_cur.end()) return it->second;
+    IDWriteTextLayout* lay = nullptr;
+    auto old = s_prev.find(s_probe);
+    if (old != s_prev.end()) {
+        lay = old->second;
+        s_prev.erase(old);
+    } else {
+        dw->CreateTextLayout(s, n, f, w, h, &lay);
+        if (!lay) return nullptr;
+    }
+    if (s_cur.size() >= kLayoutsPerGeneration) {
+        ReleaseLayouts(s_prev);
+        s_prev.swap(s_cur);
+    }
+    s_cur.emplace(s_probe, lay);
+    return lay;
+}
+
+void DrawTextCached(ID2D1RenderTarget* rt, const std::wstring& s, IDWriteTextFormat* f, const D2D1_RECT_F& r, ID2D1Brush* br) {
+    if (!f || s.empty()) return;
+    IDWriteTextLayout* lay = CachedLayout(s.c_str(), (UINT32)s.size(), f, r.right - r.left, r.bottom - r.top);
+    if (lay) rt->DrawTextLayout(D2D1::Point2F(r.left, r.top), lay, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    else rt->DrawText(s.c_str(), (UINT32)s.size(), f, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
 IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight,
                           DWRITE_TEXT_ALIGNMENT align, bool ellipsis, bool wrap) {
+    TextCacheClear();   // a new format could reuse the address of one that was released
     IDWriteTextFormat* f = nullptr;
     dw->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"", &f);
     if (!f) return nullptr;
@@ -76,10 +152,14 @@ IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT 
 
 float MeasureWidth(const std::wstring& s, IDWriteTextFormat* f) {
     if (!f || s.empty()) return 0;
+    DWRITE_TEXT_METRICS m{};
+    if (IDWriteTextLayout* cached = CachedLayout(s.c_str(), (UINT32)s.size(), f, 10000, 1000)) {
+        cached->GetMetrics(&m);
+        return m.widthIncludingTrailingWhitespace;
+    }
     IDWriteTextLayout* lay = nullptr;
     dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, 10000, 1000, &lay);
     if (!lay) return 0;
-    DWRITE_TEXT_METRICS m{};
     lay->GetMetrics(&m);
     lay->Release();
     return m.widthIncludingTrailingWhitespace;
@@ -87,6 +167,13 @@ float MeasureWidth(const std::wstring& s, IDWriteTextFormat* f) {
 
 float MeasureHeight(const std::wstring& s, IDWriteTextFormat* f, float width) {
     if (!f || s.empty()) return 0;
+    if (width >= 0) {
+        if (IDWriteTextLayout* cached = CachedLayout(s.c_str(), (UINT32)s.size(), f, width, 100000)) {
+            DWRITE_TEXT_METRICS m{};
+            cached->GetMetrics(&m);
+            return m.height;
+        }
+    }
     IDWriteTextLayout* lay = nullptr;
     dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, width, 100000, &lay);
     if (!lay) return 0;

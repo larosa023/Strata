@@ -22,8 +22,19 @@ static DWORD g_lastPost = 0;
 bool SizesAllowed(const std::wstring& folder) {
     if (!g_config.folderSizes || folder.size() < 3) return false;
     if (folder.rfind(L"\\\\", 0) == 0) return g_config.folderSizesNetwork;
-    std::wstring root = folder.substr(0, 3);
-    UINT t = GetDriveTypeW(root.c_str());
+    // asked for every folder row on every frame: remember each drive's type for a few seconds
+    struct DriveTypeSeen { UINT type = 0; DWORD at = 0; };
+    thread_local DriveTypeSeen seen[26];
+    UINT t;
+    wchar_t letter = (wchar_t)towupper(folder[0]);
+    DWORD now = GetTickCount();
+    if (letter >= L'A' && letter <= L'Z' && folder[1] == L':') {
+        DriveTypeSeen& d = seen[letter - L'A'];
+        if (!d.at || now - d.at > 5000) { wchar_t root[4] = {letter, L':', L'\\', 0}; d.type = GetDriveTypeW(root); d.at = now ? now : 1; }
+        t = d.type;
+    } else {
+        t = GetDriveTypeW(folder.substr(0, 3).c_str());
+    }
     if (t == DRIVE_REMOTE) return g_config.folderSizesNetwork;
     return t == DRIVE_FIXED || t == DRIVE_REMOVABLE || t == DRIVE_RAMDISK;
 }

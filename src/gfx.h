@@ -20,6 +20,12 @@ bool FontAvailable(const wchar_t* name);   // "Segoe UI Variable Display" when p
 IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight,
                           DWRITE_TEXT_ALIGNMENT align, bool ellipsis, bool wrap = false);
 
+// Draws text exactly like ID2D1RenderTarget::DrawText (same layout box, clipped), but keeps the text
+// layouts of recent frames, so text that is redrawn unchanged (every row while scrolling or animating)
+// isn't laid out again each frame. The cache is emptied whenever a text format is created.
+void DrawTextCached(ID2D1RenderTarget* rt, const std::wstring& s, IDWriteTextFormat* f, const D2D1_RECT_F& r, ID2D1Brush* br);
+void TextCacheClear();
+
 inline D2D1_COLOR_F Rgb(uint32_t rgb, float a = 1.0f) {
     return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.f, ((rgb >> 8) & 0xFF) / 255.f, (rgb & 0xFF) / 255.f, a);
 }
@@ -56,7 +62,7 @@ struct Canvas {
     void Text(const std::wstring& s, IDWriteTextFormat* f, const D2D1_RECT_F& r, D2D1_COLOR_F c) {
         if (!f || s.empty()) return;
         br->SetColor(c);
-        rt->DrawText(s.c_str(), (UINT32)s.size(), f, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        DrawTextCached(rt, s, f, r, br);
     }
     void Glyph(wchar_t g, IDWriteTextFormat* f, const D2D1_RECT_F& r, D2D1_COLOR_F c) {
         wchar_t s[2] = {g, 0};

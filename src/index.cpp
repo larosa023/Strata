@@ -23,8 +23,7 @@ struct Entry {
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
 struct IndexData {
     std::vector<Entry> entries;
-    std::wstring names;    // original case
-    std::wstring lower;    // lowercase copy for matching
+    std::wstring names;    // original case (searches lowercase each name as they go, so no second copy is kept)
     time_t built = 0;
 };
 }  // namespace
@@ -99,8 +98,6 @@ static bool Load(IndexData& d) {
         ok = (!n || (ReadFile(h, d.entries.data(), (DWORD)(n * sizeof(Entry)), &r, nullptr) && r == n * sizeof(Entry))) &&
              (!m || (ReadFile(h, &d.names[0], (DWORD)(m * sizeof(wchar_t)), &r, nullptr) && r == m * sizeof(wchar_t)));
         d.built = (time_t)built;
-        d.lower = d.names;
-        if (!d.lower.empty()) CharLowerBuffW(&d.lower[0], (DWORD)d.lower.size());
     }
     CloseHandle(h);
     return ok;
@@ -168,8 +165,8 @@ static void Builder() {
             Crawl(fresh);
             if (g_stop) { g_building = false; return; }
             fresh.built = time(nullptr);
-            fresh.lower = fresh.names;
-            if (!fresh.lower.empty()) CharLowerBuffW(&fresh.lower[0], (DWORD)fresh.lower.size());
+            fresh.entries.shrink_to_fit();   // the crawl grew these by doubling: give the spare room back
+            fresh.names.shrink_to_fit();
             Save(fresh);
             {
                 std::unique_lock<std::shared_mutex> l(g_lock);
@@ -203,6 +200,18 @@ void IndexApplySettings() {
     }
 }
 
+// Same result as CharLowerBuffW on the name (it maps each character on its own), with a quick path
+// for plain ASCII letters, which most names are made of.
+static void LowerInto(const wchar_t* s, size_t n, std::wstring& out) {
+    out.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        wchar_t c = s[i];
+        if (c < 0x80) { if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32); }
+        else CharLowerBuffW(&c, 1);
+        out[i] = c;
+    }
+}
+
 bool IndexQuery(const std::vector<std::wstring>& roots, const SearchQuery& q, size_t max, std::vector<Item>& out, bool& capped) {
     std::shared_lock<std::shared_mutex> l(g_lock);
     if (!g_ready) return false;
@@ -210,10 +219,11 @@ bool IndexQuery(const std::vector<std::wstring>& roots, const SearchQuery& q, si
     const IndexData& d = g_data;
     std::vector<std::wstring> rootsLower;
     for (auto& r : roots) rootsLower.push_back(ToLower(r));
+    std::wstring nameLower;   // reused for every entry (no allocation per name)
     for (uint32_t i = 0; i < d.entries.size(); ++i) {
         const Entry& e = d.entries[i];
         if (e.parent == UINT32_MAX) continue;
-        std::wstring nameLower(d.lower, e.nameOff, e.nameLen);
+        LowerInto(d.names.data() + e.nameOff, e.nameLen, nameLower);
         FILETIME mt{(DWORD)(e.modified & 0xFFFFFFFF), (DWORD)(e.modified >> 32)};
         if (!q.Match(nameLower, e.flags & 1, e.size, mt)) continue;
         std::wstring full = FullPath(d, i);

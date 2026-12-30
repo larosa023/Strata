@@ -4,6 +4,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <thread>
+#include <atomic>
 #include <mutex>
 #include <map>
 #include <unordered_map>
@@ -132,8 +133,27 @@ std::wstring FormatSize(uint64_t b) {
     return buf;
 }
 
+// Dates are drawn for every visible row on every frame; turning a FILETIME into local date text goes
+// through the time zone and the locale each time, so the text is kept per minute (what is shown).
+static std::atomic<uint32_t> g_dateGen{0};
+void FormatDateReset() { ++g_dateGen; }   // the time zone or date format changed
+
+static std::wstring FormatDateNow(const FILETIME& ft);
 std::wstring FormatDate(const FILETIME& ft) {
     if (!ft.dwHighDateTime && !ft.dwLowDateTime) return L"";
+    thread_local std::unordered_map<uint64_t, std::wstring> cache;
+    thread_local uint32_t gen = 0;
+    uint32_t want = g_dateGen.load();
+    if (gen != want || cache.size() > 20000) { cache.clear(); gen = want; }
+    uint64_t minute = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 600000000ull;
+    auto it = cache.find(minute);
+    if (it != cache.end()) return it->second;
+    std::wstring s = FormatDateNow(ft);
+    cache.emplace(minute, s);
+    return s;
+}
+
+static std::wstring FormatDateNow(const FILETIME& ft) {
     SYSTEMTIME utc, local;
     if (!FileTimeToSystemTime(&ft, &utc) || !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) return L"";
     wchar_t d[64] = {}, t[64] = {};

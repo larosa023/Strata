@@ -74,3 +74,4 @@ void MarkLatest(int tab, uint64_t gen);
 bool Superseded(int tab, uint64_t gen);
 std::wstring FormatSize(uint64_t bytes);
 std::wstring FormatDate(const FILETIME& ft);
+void FormatDateReset();   // after a time zone or date format change

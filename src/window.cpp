@@ -65,6 +65,7 @@ struct Pane {
     int anchor = -1;
     float scroll = 0, scrollTarget = 0;
     bool loading = false, loaded = false;
+    bool sizesStale = false;                 // folder sizes changed while this pane was off screen (it sorts by them)
     DWORD error = 0;
     double ms = 0;
     DWORD loadedAt = 0;
@@ -410,6 +411,7 @@ static void Redraw() { if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE); }
 // ============================================================ animation
 // Small eased transitions (panels, tabs, the active pane, overlays, newly opened folders).
 // Settings > Layout > Animations: none / fast / smooth; Windows' "Animation effects" off turns them off too.
+static bool g_drivesStale = false;   // the drive list's minute refresh was skipped while hidden
 constexpr UINT_PTR TIMER_ANIM = 14;
 static DWORD g_animUntil = 0;
 static float AnimScale() {
@@ -842,6 +844,25 @@ static void BuildView(Pane& t) {
     if (!focusName.empty())
         for (int v = 0; v < (int)t.view.size(); ++v) if (t.items[t.view[v]].name == focusName) { t.focus = v; break; }
     if (t.anchor >= (int)t.view.size()) t.anchor = -1;
+}
+
+// Does the order of this pane's rows depend on folder sizes?
+static bool OrderUsesSizes(const Pane& t) {
+    return !t.dupes && (t.viewMode == ViewSpace || t.sortColumn == ColSize);
+}
+// Folder sizes came in: rescale the size bars (the biggest item here) without sorting again
+static void RefreshSizeBars(Pane& t) {
+    uint64_t maxSize = 0;
+    for (int i : t.view) {
+        const Item& it = t.items[i];
+        uint64_t v = it.size;
+        if (it.isDir() && it.path.empty()) {
+            FolderSize fs;
+            if (SizesGet(PathJoin(t.path, it.name), fs) && fs.done) v = fs.bytes;
+        }
+        maxSize = std::max(maxSize, v);
+    }
+    t.maxSize = maxSize;
 }
 
 static float ListViewH(const Pane& t) { return std::max(0.0f, t.rcList.bottom - t.rcList.top); }
@@ -3312,6 +3333,7 @@ static void PaintDust(Pane& t) {
 }
 
 static void PaintPane(Pane& t, int paneIdx, const D2D1_RECT_F& area, bool active) {
+    if (t.sizesStale) { t.sizesStale = false; if (t.loaded) BuildView(t); }   // sorted by size: sizes came in while off screen
     float left = area.left, top = area.top, bottom = area.bottom, right = area.right;
     t.rcPane = area;
     g_cv.Fill(area, MainColor());
@@ -8202,7 +8224,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             Redraw();
             return DefWindowProcW(hwnd, msg, wp, -1);
         case WM_ACTIVATE:
-            if (LOWORD(wp) != WA_INACTIVE) g_activatedAt = GetTickCount();
+            if (LOWORD(wp) != WA_INACTIVE) {
+                g_activatedAt = GetTickCount();
+                if (g_drivesStale) { g_drivesStale = false; ListDrivesAsync(hwnd); }   // skipped while hidden
+            }
             else { KillTimer(hwnd, TIMER_CLICKRENAME); g_clickRenameRow = -1; }
             Redraw();
             break;
@@ -8403,7 +8428,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     Redraw();
                     return 0;
                 case TIMER_DRIVES:
-                    ListDrivesAsync(hwnd);
+                    // free space on the drives; nobody sees it while Strata is minimized or in the tray
+                    // (drives plugged in or removed still arrive as WM_DEVICECHANGE)
+                    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) g_drivesStale = true;
+                    else ListDrivesAsync(hwnd);
                     return 0;
                 case TIMER_MARQUEE: {
                     if (g_drag != Drag::Marquee) { KillTimer(hwnd, TIMER_MARQUEE); return 0; }
@@ -8433,7 +8461,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_STRATA_QUEUEASK: OnQueueAsk(reinterpret_cast<QueueAsk*>(lp)); return 0;
         case WM_STRATA_QUEUE: Redraw(); return 0;
         case WM_STRATA_SIZES:
-            for (auto& tb_ : g_tabs) for (auto& pn : tb_.pane) if (pn.loaded && !DriveView(pn)) BuildView(pn);
+            // New folder sizes only change the order of panes sorted by size (or the Space view); other
+            // panes just need their size bars rescaled. Panes off screen catch up when they are drawn.
+            for (int ti = 0; ti < (int)g_tabs.size(); ++ti)
+                for (int k = 0; k < kMaxPanes; ++k) {
+                    Pane& pn = g_tabs[ti].pane[k];
+                    if (!pn.loaded || DriveView(pn)) continue;
+                    if (!OrderUsesSizes(pn)) { RefreshSizeBars(pn); continue; }
+                    if (ti == g_active && SlotVisible(k)) { BuildView(pn); pn.sizesStale = false; }
+                    else pn.sizesStale = true;
+                }
             Redraw();
             return 0;
         case WM_STRATA_UPDATE: AutoUpdateOnStatus(); OnUpdateStatus(); return 0;
@@ -8452,7 +8489,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE) ListDrivesAsync(hwnd);
             return TRUE;
         case WM_SETTINGCHANGE:
+            FormatDateReset();   // the date format may have changed
             if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) ApplyTheme();
+            break;
+        case WM_TIMECHANGE:
+            FormatDateReset();
+            Redraw();
             break;
         case WM_DWMCOLORIZATIONCOLORCHANGED:
             ApplyTheme();
