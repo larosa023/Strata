@@ -25,6 +25,14 @@ on:
         description: Also record the README preview clip on Windows (scripts/record-preview.ps1)
         type: boolean
         default: false
+      perf:
+        description: Also compare speed and memory with a release on Windows (scripts/perf-check.ps1)
+        type: boolean
+        default: false
+      perf_baseline:
+        description: Release tag to compare with (empty = the latest release)
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -152,6 +160,41 @@ jobs:
         with:
           name: preview
           path: preview/
+          if-no-files-found: warn
+
+  # By hand only: start-up time, memory and CPU of this build next to a release, on the Windows runner.
+  # The table is in the run's summary and in the log (lines starting "PERF|").
+  perf:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.perf
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Strata-win-x64
+          path: dist
+
+      - name: Download the release to compare with
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ inputs.perf_baseline }}'
+          if (-not $tag) { $tag = gh release view -R $env:GITHUB_REPOSITORY --json tagName -q .tagName }
+          gh release download $tag -R $env:GITHUB_REPOSITORY -p Strata.exe -D old
+          "BASELINE=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Measure
+        shell: pwsh
+        run: ./scripts/perf-check.ps1 -Old old/Strata.exe -New dist/Strata.exe -Out perf -OldLabel $env:BASELINE
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf
+          path: perf/
           if-no-files-found: warn
 
   # Only reached when the launch check passed
