@@ -7,7 +7,7 @@ Part of the larosa023 suite of lightweight Windows apps (Foyer, Faderly, Ember, 
 
 *Recorded from Strata 0.6.0 on a Windows machine with sample folders ([video version](docs/preview.mp4)).*
 
-**Status: v0.6.0.** Strata has:
+**Status: v0.6.1.** Strata has:
 - **split screen** with up to four folders in one window (drag a tab onto a pane to split), F5/F6, a transfer queue with undo, and batch rename
 - whole-PC search with filters and saved searches
 - folder sizes and a **Space treemap**, color tags, and **version stacking** for `rev1/rev2/rev3` files
