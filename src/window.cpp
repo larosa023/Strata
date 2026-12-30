@@ -7760,7 +7760,7 @@ static float DrawKeys(const std::wstring& keys, float right, float cy, float alp
         D2D1_RECT_F r = R(x - w, cy - 10, x, cy + 10);
         g_cv.FillRound(r, 4, Alpha(g_theme.text, 0.07f * alpha));
         g_cv.StrokeRound(r, 4, Alpha(g_theme.divider, alpha), 1);
-        g_cv.Text(parts[k], g_fCenter == nullptr ? g_fSmall : g_fSmall, R(r.left + 6, r.top, r.right, r.bottom), Alpha(g_theme.subtext, alpha));
+        g_cv.Text(parts[k], g_fSmall, R(r.left + 6, r.top, r.right, r.bottom), Alpha(g_theme.subtext, alpha));
         x -= w + 4;
     }
     return right - x;

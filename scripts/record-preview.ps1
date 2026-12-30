@@ -25,7 +25,7 @@ public static class W {
 }
 '@
 function Key([byte[]]$vk, [int]$after = 350) { [W]::Keys($vk); Start-Sleep -Milliseconds $after }
-function Type([string]$text, [int]$gap = 90, [int]$after = 300) {
+function TypeText([string]$text, [int]$gap = 90, [int]$after = 300) {
   foreach ($c in $text.ToCharArray()) { [System.Windows.Forms.SendKeys]::SendWait([string]$c); Start-Sleep -Milliseconds $gap }
   Start-Sleep -Milliseconds $after
 }
@@ -112,23 +112,23 @@ Start-Sleep -Milliseconds 1200
 [void][W]::SetForegroundWindow($h)
 
 # 1. open Projects, then Smith Residence: rows slide in
-Type 'Proj' 70 200; Key 0x0D 1300
-Type 'Smith' 70 200; Key 0x0D 1500
+TypeText 'Proj' 70 200; Key 0x0D 1300
+TypeText 'Smith' 70 200; Key 0x0D 1500
 # 2. the version stack: Plans_rev1-3 shown as one row, opened with Right
-Type 'Plans' 60 200; Key 0x27 1300; Still $h 'stack.png'; Key 0x25 600
+TypeText 'Plans' 60 200; Key 0x27 1300; Still $h 'stack.png'; Key 0x25 600
 # 3. split screen: the new pane springs in; open Harbor Clinic there
 Key @(0x11, 0x10, 0xDC) 1300
-Key 0x08 900; Type 'Harb' 70 200; Key 0x0D 1300; Still $h 'split.png'
+Key 0x08 900; TypeText 'Harb' 70 200; Key 0x0D 1300; Still $h 'split.png'
 # 4. back to the left pane, copy the big zip to the other pane: a file hops in the status bar
-Key 0x09 500; Type 'Site s' 60 300; Key 0x74 2400; Still $h 'transfer.png'
+Key 0x09 500; TypeText 'Site s' 60 300; Key 0x74 2400; Still $h 'transfer.png'
 # 5. the command palette
-Key @(0x11, 0x10, 0x50) 600; Type 'zip' 160 700; Still $h 'palette.png'; Key 0x28 300; Key 0x28 500; Key 0x1B 600
+Key @(0x11, 0x10, 0x50) 600; TypeText 'zip' 160 700; Still $h 'palette.png'; Key 0x28 300; Key 0x28 500; Key 0x1B 600
 # 6. right-click menu unfolds, the highlight glides
-Type 'Quant' 60 300; Key @(0x10, 0x79) 900; Key 0x28 250; Key 0x28 250; Key 0x28 500; Still $h 'menu.png'; Key 0x1B 500
+TypeText 'Quant' 60 300; Key @(0x10, 0x79) 900; Key 0x28 250; Key 0x28 250; Key 0x28 500; Still $h 'menu.png'; Key 0x1B 500
 # 7. delete: the row dusts away
-Type 'Old n' 60 400; Key 0x2E 1300
+TypeText 'Old n' 60 400; Key 0x2E 1300
 # 8. the tour: spotlight glides from part to part
-Key @(0x11, 0x10, 0x50) 500; Type 'tour' 120 500; Key 0x0D 1500; Still $h 'tour1.png'
+Key @(0x11, 0x10, 0x50) 500; TypeText 'tour' 120 500; Key 0x0D 1500; Still $h 'tour1.png'
 Key 0x27 1700; Still $h 'tour2.png'; Key 0x27 1600; Key 0x1B 900
 
 $rec.WaitForExit(20000) | Out-Null
