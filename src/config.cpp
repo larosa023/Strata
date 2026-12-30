@@ -112,6 +112,7 @@ static const BoolField kBools[] = {
     {L"autoCheck", &Config::autoCheck}, {L"autoInstall", &Config::autoInstall}, {L"restoreSession", &Config::restoreSession},
     {L"stackVersions", &Config::stackVersions}, {L"soundOnFinish", &Config::soundOnFinish}, {L"notifyOnFinish", &Config::notifyOnFinish},
     {L"compareContents", &Config::compareContents}, {L"compareOnlyDiffs", &Config::compareOnlyDiffs},
+    {L"tourDone", &Config::tourDone},
 };
 
 static const StrField kStrs[] = {
@@ -347,6 +348,7 @@ void ConfigLoad() {
     json::Value root;
     if (!ReadUtf8File(ConfigPath(), text)) {
         Log(L"No config.json yet; using defaults");
+        g_configFirstRun = true;
         DefaultPins();
         ConfigDefaultTags();
         ConfigSave();
@@ -369,6 +371,7 @@ void ConfigLoad() {
 }
 
 bool g_configSecondaryWindow = false;
+bool g_configFirstRun = false;
 
 void ConfigSave() {
     json::Value root = ToJson();

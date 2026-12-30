@@ -104,7 +104,10 @@ struct Pane {
     size_t dupesGroups = 0;
     bool spaceSticky = false;                // Space view follows you into subfolders
     std::vector<D2D1_RECT_F> spaceRects;     // Space view tiles, per view position
-    DWORD shownAt = 0;                       // when a newly opened folder appeared (fade-in)
+    DWORD shownAt = 0;                       // when a newly opened folder appeared (fade-in, rows slide in one after another)
+    DWORD loadStart = 0;                     // when the current listing was asked for (a slow folder shows placeholder rows)
+    int stackAnimHead = -1;                  // version stack just opened: its older versions slide out from under it
+    DWORD stackAnimAt = 0;
     // geometry from the last paint (DIPs)
     D2D1_RECT_F rcPane{}, rcList{}, rcHeader{};
     std::vector<ColGeom> cols;
@@ -129,7 +132,7 @@ struct Tab {
 }  // namespace
 
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
-enum class Focus { List, Search, Path, Rename, Jump };
+enum class Focus { List, Search, Path, Rename, Jump, Palette };
 }  // namespace
 
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
@@ -139,7 +142,7 @@ enum ZoneKind {
     ZList, ZScrollbar, ZPaneSplitter, ZPreviewSplitter, ZViewSwitch, ZUpdatePill, ZQueueStatus, ZQueueJobPause, ZQueueJobCancel,
     ZQueueClear, ZQueueClose, ZPreviewButton, ZSideTag, ZSideSaved, ZSideRecent, ZSideSection, ZPreviewToggle,
     ZCmd, ZStack, ZFocusChip, ZFocusClear, ZJumpItem, ZQlPrev, ZQlNext, ZQlClose, ZQlOpen, ZOverlay, ZToast, ZToastAction, ZToastClose,
-    ZPaneSplitterH, ZPaneCaption, ZPaneClose
+    ZPaneSplitterH, ZPaneCaption, ZPaneClose, ZPalItem, ZTourNext, ZTourBack, ZTourSkip
 };
 }  // namespace
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
@@ -418,6 +421,9 @@ static float AnimScale() {
     return g_config.animation == L"fast" ? 0.6f : 1.0f;
 }
 static float Ease(float t) { t = std::clamp(t, 0.0f, 1.0f); float u = 1 - t; return 1 - u * u * u; }
+// Ease out with a small overshoot, like a spring settling (the hub's springy panes and dialogs)
+static float EaseSpring(float t) { t = std::clamp(t, 0.0f, 1.0f); const float c1 = 1.05f, c3 = c1 + 1; float u = t - 1; return 1 + c3 * u * u * u + c1 * u * u; }
+float UiAnimScale() { return AnimScale(); }   // the themed menus use the same setting
 static void AnimKick(float ms) {
     if (ms <= 0 || !g_hwnd) return;
     DWORD until = GetTickCount() + (DWORD)ms + 20;
@@ -431,11 +437,13 @@ struct Anim {
     float from = 0, to = 0, dur = 0;
     DWORD start = 0;
     bool init = false;
+    bool spring = false;                     // settle with a small overshoot
     float Value() const {
         if (dur <= 0) return to;
         float k = (GetTickCount() - start) / dur;
-        return k >= 1 ? to : from + (to - from) * Ease(k);
+        return k >= 1 ? to : from + (to - from) * (spring ? EaseSpring(k) : Ease(k));
     }
+    bool Moving() const { return dur > 0 && (GetTickCount() - start) < dur; }
     void Target(float v, float ms) {
         if (!init) { from = to = v; init = true; dur = 0; return; }
         if (v == to) return;
@@ -457,6 +465,16 @@ static float Since(DWORD t0, float ms) {
     AnimKick(d - el);
     return Ease(el / d);
 }
+// 0..1 progress of item `i` in a list that appears one item after another, `stepMs` apart (1 when animations are off)
+static float Stagger(DWORD t0, int i, float stepMs, float ms) {
+    float sc = AnimScale();
+    if (!t0 || sc <= 0) return 1;
+    float d = ms * sc;
+    float el = (float)(int)(GetTickCount() - t0) - i * stepMs * sc;
+    if (el >= d) return 1;
+    AnimKick(d - el);
+    return el <= 0 ? 0 : Ease(el / d);
+}
 static Anim g_aSidebar, g_aPreview, g_aTab;
 
 // ============================================================ overlay state
@@ -474,6 +492,38 @@ struct Toast { int id = 0; std::wstring title, body, folder; bool problem = fals
 }  // namespace
 static QuickLook g_ql;
 static JumpState g_jump;
+// command palette (Ctrl+Shift+P) and the first-run tour (their code is in the overlays section)
+namespace {
+struct PalCmd {
+    std::wstring name, keys, also;   // also: other words it's found by ("zip" finds "Make a zip")
+    wchar_t glyph = 0;
+    bool on = true;
+    std::function<void()> run;
+};
+struct PalHit { int cmd; int score; std::vector<std::pair<size_t, size_t>> hl; };
+struct PaletteState {
+    bool open = false;
+    DWORD openedAt = 0;
+    TextInput input;
+    std::vector<PalCmd> cmds;
+    std::vector<PalHit> hits;
+    int sel = 0, top = 0;
+    Anim selY;
+};
+}  // namespace
+static PaletteState g_pal;
+constexpr int kPalRows = 9;
+namespace {
+struct TourState {
+    bool open = false;
+    int step = 0;
+    DWORD openedAt = 0, stepAt = 0;
+    Anim hole[4];
+};
+}  // namespace
+static TourState g_tour;
+static IDWriteTextFormat *g_fTourBody = nullptr, *g_fTourTitle = nullptr;
+constexpr UINT_PTR TIMER_TOUR = 42;
 static std::vector<Toast> g_toasts;
 static int g_toastNext = 1;
 static std::wstring g_trayToastFolder;
@@ -493,6 +543,19 @@ constexpr DWORD kToastLife = 7000;
 
 // forward declarations (features defined further down)
 static void TogglePreview();
+static void PaletteOpen();
+static void PaletteClose();
+static bool PaletteKey(UINT vk);
+static void PaletteRun(int i);
+static void PaletteWheel(int delta);
+static void PaintPalette();
+static bool TourKey(UINT vk);
+static void TourGo(int step);
+static void TourClose();
+static void PaintTour();
+static void ApplyTheme();
+static void DustStart(Pane& t, const std::vector<std::wstring>& paths);
+static void DustCancel(const std::vector<std::wstring>& paths);
 static void ToggleDual();
 static void ToggleGrid();
 static void QuickPreview();
@@ -508,7 +571,9 @@ static float SidebarW();
 static float PreviewW();
 static bool g_manualUpdateCheck = false;
 
+static DWORD g_statusAt = 0;   // when the status message changed (it slides up into place)
 static void SetStatus(const std::wstring& msg) {
+    if (msg != g_statusMsg) g_statusAt = GetTickCount();
     g_statusMsg = msg;
     SetTimer(g_hwnd, TIMER_STATUS, 5000, nullptr);
     Redraw();
@@ -873,6 +938,7 @@ static void Load(Pane& t, bool keepState) {
     if (!t.tagFilter.empty()) { ShowTag(t, t.tagFilter); return; }
     t.gen = g_nextGen++;
     t.loading = true;
+    t.loadStart = GetTickCount();
     if (keepState) {
         // (restoreSel may already hold names to select, e.g. items just pasted)
         for (int v : t.view) if (t.sel[v]) t.restoreSel.insert(t.items[v].name);
@@ -1743,6 +1809,7 @@ static void DoDelete(bool permanent) {
                                             false, DlgSpec::Question);
         if (!ok) return;
     }
+    DustStart(t, paths);
     FileOpAsync(g_hwnd, permanent ? OpKind::Delete : OpKind::Recycle, paths, L"");
 }
 
@@ -2947,6 +3014,34 @@ static void EmptyState(Pane& t) {
         title = L"Nothing tagged yet";
         sub = L"Right-click a file or folder → Tag";
     } else if (t.loading && !t.loaded) {
+        // a folder that's slow to list (a network drive, a huge folder): placeholder rows with a soft shimmer
+        // running across them (from the animation hub: Skeleton shimmer)
+        DWORD el = GetTickCount() - t.loadStart;
+        if (t.loadStart && el > 180 && t.viewMode == ViewList) {
+            float rh = RowH(), left = t.rcList.left + 18, maxW = std::min(t.rcList.right - left - 24, 520.0f);
+            int rows = std::min(10, (int)(ListViewH(t) / rh));
+            float sc = std::max(0.25f, AnimScale());
+            float phase = AnimScale() > 0 ? std::fmod(el / (1400.0f * sc), 1.0f) : -1;
+            float fadeIn = std::min(1.0f, (el - 180) / 200.0f);
+            for (int i = 0; i < rows; ++i) {
+                float y = t.rcList.top + i * rh + rh / 2;
+                float w = maxW * (0.45f + 0.35f * ((i * 37) % 10) / 10.0f);
+                float a = fadeIn * (1 - i * 0.07f);
+                g_cv.FillRound(R(left, y - 7, left + 16, y + 7), 4, Alpha(g_theme.text, 0.07f * a));
+                g_cv.FillRound(R(left + 26, y - 5, left + 26 + w, y + 5), 5, Alpha(g_theme.text, 0.07f * a));
+                if (phase >= 0) {
+                    // the bright band: a soft spot moving left to right, a little later on each row
+                    float bx = left - 80 + (maxW + 200) * std::fmod(phase + i * 0.04f, 1.0f);
+                    for (int b = 0; b < 6; ++b) {
+                        float bw = 14 - b * 2.0f, x0 = std::max(left + 26, bx - bw * 3), x1 = std::min(left + 26 + w, bx + bw * 3);
+                        if (x1 > x0) g_cv.FillRound(R(x0, y - 5, x1, y + 5), 5, Alpha(g_theme.accent, 0.035f * a));
+                    }
+                }
+            }
+            AnimKick(60);
+            return;
+        }
+        if (el <= 180) { AnimKick((float)(200 - el)); return; }
         title = L"Loading…";
     } else if (t.error) {
         glyph = 0xE783;
@@ -3143,6 +3238,79 @@ static std::wstring SpaceHeaderText(const Pane& t) {
     return s;
 }
 
+// ---- deleted rows dust away (from the animation hub: Dust away). The row is hidden at once and a copy of its
+// icon and name drifts off to the right, coming apart into specks, while the folder reloads underneath.
+namespace {
+struct DustGhost { int paneId; D2D1_RECT_F row; std::wstring name; int icon; DWORD born; int seed; };
+}  // namespace
+static std::vector<DustGhost> g_dust;
+static std::set<std::wstring> g_dusting;    // lowercase paths whose rows are hidden while they go
+static DWORD g_dustAt = 0;
+
+static void DustStart(Pane& t, const std::vector<std::wstring>& paths) {
+    if (AnimScale() <= 0 || t.viewMode != ViewList || t.rcList.bottom <= t.rcList.top) return;
+    std::set<std::wstring> want;
+    for (auto& p : paths) want.insert(ToLower(p));
+    float rh = RowH();
+    int first = std::max(0, (int)std::floor(t.scroll / rh));
+    int last = std::min((int)t.view.size() - 1, (int)std::ceil((t.scroll + ListViewH(t)) / rh));
+    DWORD now = GetTickCount();
+    int n = 0;
+    for (int v = first; v <= last && n < 40; ++v) {
+        const Item& it = t.items[t.view[v]];
+        std::wstring full = ToLower(ItemPath(t, it));
+        if (!want.count(full)) continue;
+        float y = t.rcList.top + v * rh - t.scroll;
+        float left = t.cols.empty() ? t.rcList.left + 12 : t.cols.front().left;
+        g_dust.push_back({t.id, R(left, y, std::min(t.rowRight, left + 420), y + rh), DisplayName(it), it.icon, now + (DWORD)(n * 25), v * 7919 + 13});
+        ++n;
+    }
+    for (auto& p : want) g_dusting.insert(p);
+    g_dustAt = now;
+    AnimKick(450 + n * 25);
+}
+static void DustCancel(const std::vector<std::wstring>& paths) {
+    for (auto& p : paths) g_dusting.erase(ToLower(p));
+}
+static void PaintDust(Pane& t) {
+    if (g_dust.empty()) {
+        if (!g_dusting.empty() && GetTickCount() - g_dustAt > 3000) g_dusting.clear();   // the folder has reloaded by now
+        return;
+    }
+    float sc = std::max(0.3f, AnimScale());
+    for (auto& g : g_dust) {
+        if (g.paneId != t.id) continue;
+        int el = (int)(GetTickCount() - g.born);
+        if (el < 0) el = 0;
+        float k = std::min(1.0f, el / (420.0f * sc));
+        float e = Ease(k);
+        float cy = (g.row.top + g.row.bottom) / 2;
+        float dx = e * 28;
+        D2D1_RECT_F r = R(g.row.left + dx, g.row.top, g.row.right + dx, g.row.bottom);
+        PushFade(R(t.rcList.left, g.row.top - 20, t.rcList.right, g.row.bottom + 20), 1 - e);
+        g_cv.FillRound(R(r.left - 6, r.top + 1, r.right, r.bottom - 1), 6, Alpha(Rgb(0xE5484D), 0.10f * (1 - k)));
+        DrawItemIcon(g.icon, r.left + 8, cy, 16);
+        float nameW = std::min(MeasureWidth(g.name, g_fUi), r.right - r.left - 40);
+        g_cv.Text(g.name, g_fUi, R(r.left + 34, r.top, r.left + 34 + nameW + 4, r.bottom), g_theme.text);
+        PopFade();
+        // specks breaking off the end of the name, drifting up and right
+        uint32_t h = (uint32_t)g.seed * 2654435761u;
+        for (int i = 0; i < 10; ++i) {
+            h ^= h << 13; h ^= h >> 17; h ^= h << 5;
+            float rx = (h % 1000) / 1000.0f, ry = ((h >> 10) % 1000) / 1000.0f;
+            float start = rx * 0.35f;
+            float p = std::clamp((k - start) / (1 - start), 0.0f, 1.0f);
+            if (p <= 0 || p >= 1) continue;
+            float px = g.row.left + 34 + nameW * (0.4f + 0.6f * rx) + p * (30 + 50 * ry);
+            float py = cy + (ry - 0.5f) * 10 - p * (10 + 22 * rx);
+            g_cv.Circle(px, py, 1.2f + 1.3f * (1 - p), Alpha(g_theme.subtext, 0.75f * (1 - p)));
+        }
+    }
+    DWORD now = GetTickCount();
+    g_dust.erase(std::remove_if(g_dust.begin(), g_dust.end(), [&](const DustGhost& g) { return (int)(now - g.born) > (int)(440 * sc); }), g_dust.end());
+    if (!g_dust.empty()) AnimKick(40);
+}
+
 static void PaintPane(Pane& t, int paneIdx, const D2D1_RECT_F& area, bool active) {
     float left = area.left, top = area.top, bottom = area.bottom, right = area.right;
     t.rcPane = area;
@@ -3247,11 +3415,40 @@ static void PaintPane(Pane& t, int paneIdx, const D2D1_RECT_F& area, bool active
         t.rowRight = rowRight;
         if (active) g_rcRenameBox = R(0, 0, 0, 0);
         float iconSz = g_config.iconSize == L"large" ? 24.0f : g_config.iconSize == L"small" ? 14.0f : 16.0f;
+        // rows of a version stack that just opened slide out from under its newest version (hub: Version stack)
+        const std::vector<int>* stackKids = nullptr;
+        int stackHeadV = -1;
+        if (t.stackAnimHead >= 0 && t.stackAnimAt) {
+            auto sm = t.stackMembers.find(t.stackAnimHead);
+            if (sm != t.stackMembers.end()) stackKids = &sm->second;
+            for (int v = 0; v < (int)t.view.size(); ++v) if (t.view[v] == t.stackAnimHead) { stackHeadV = v; break; }
+            if (Since(t.stackAnimAt, 260) >= 1) t.stackAnimAt = 0;
+        }
         for (int v = first; v <= last; ++v) {
             int idx = t.view[v];
             const Item& it = t.items[idx];
             std::wstring full = ItemPath(t, it);
+            if (!g_dusting.empty() && g_dusting.count(ToLower(full))) continue;   // being deleted: its ghost dusts away instead
             float y = t.rcList.top + v * rh - t.scroll;
+            // a newly opened folder: rows slide in one after another (hub: Staggered list)
+            float slide = 0, rowFade = 1;
+            if (t.shownAt && v - first < 16) {
+                float k = Stagger(t.shownAt, v - first, 16, 210);
+                slide = (1 - k) * -16;
+            }
+            if (stackKids && stackHeadV >= 0 && v > stackHeadV && t.stackAnimAt &&
+                std::find(stackKids->begin(), stackKids->end(), idx) != stackKids->end()) {
+                float k = Stagger(t.stackAnimAt, v - stackHeadV - 1, 30, 230);
+                y -= (1 - k) * (v - stackHeadV) * rh;
+                rowFade = k;
+            }
+            bool moved = slide != 0 || rowFade < 1;
+            D2D1_MATRIX_3X2_F rowTransform;
+            if (moved) {
+                g_rt->GetTransform(&rowTransform);
+                g_rt->SetTransform(D2D1::Matrix3x2F::Translation(slide, 0) * rowTransform);
+                if (rowFade < 1) PushFade(R(t.rcList.left, y, t.rcList.right, y + rh), rowFade);
+            }
             D2D1_RECT_F row = R(t.rcList.left + 6, y + 1, rowRight, y + rh - 1);
             bool sel = t.sel[idx] != 0;
             if (t.dupes && it.group % 2 == 0) g_cv.Fill(R(t.rcList.left, y, t.rcList.right, y + rh), Alpha(g_theme.text, 0.035f));   // alternate sets
@@ -3373,9 +3570,14 @@ static void PaintPane(Pane& t, int paneIdx, const D2D1_RECT_F& area, bool active
                         break;
                 }
             }
+            if (moved) {
+                if (rowFade < 1) PopFade();
+                g_rt->SetTransform(rowTransform);
+            }
         }
     }
     if (appear < 1) PopFade();
+    PaintDust(t);
     // marquee
     if (active && g_drag == Drag::Marquee && g_dragMoved) {
         D2D1_RECT_F m = R(std::min(g_marqueeA.x, g_marqueeB.x), std::min(g_marqueeA.y, g_marqueeB.y) - t.scroll + t.rcList.top,
@@ -3516,28 +3718,104 @@ static Anim g_aBar[3];        // the active pane's accent bar: its left, top and
 static int g_barSlot = -1;
 static int g_barPanes = 0;
 
+// ---- panes grow in when you split and close up when one closes (from the animation hub: Multiview shuffle).
+// Each pane's rect eases to its new place with a small spring; keyed by pane id, since closing a pane shifts slots.
+namespace {
+struct PaneAnim { Anim r[4]; };
+}  // namespace
+static std::map<int, PaneAnim> g_paneAnim;
+static std::wstring g_paneAnimKey;
+static D2D1_RECT_F g_paneAnimArea{};
+static int g_paneAnimTab = -1, g_paneAnimActive = -1;
+
+static bool RectSame(const D2D1_RECT_F& a, const D2D1_RECT_F& b) {
+    return std::fabs(a.left - b.left) < 0.5f && std::fabs(a.top - b.top) < 0.5f && std::fabs(a.right - b.right) < 0.5f && std::fabs(a.bottom - b.bottom) < 0.5f;
+}
+// A new pane starts squeezed flat on the side away from the pane it split from, then opens out
+static D2D1_RECT_F PaneSeed(const D2D1_RECT_F& rc, const D2D1_RECT_F& from) {
+    float dx = (rc.left + rc.right) / 2 - (from.left + from.right) / 2, dy = (rc.top + rc.bottom) / 2 - (from.top + from.bottom) / 2;
+    if (std::fabs(dx) >= std::fabs(dy)) return dx >= 0 ? R(rc.right, rc.top, rc.right, rc.bottom) : R(rc.left, rc.top, rc.left, rc.bottom);
+    return dy >= 0 ? R(rc.left, rc.bottom, rc.right, rc.bottom) : R(rc.left, rc.top, rc.right, rc.top);
+}
+// Replaces each rect with where it is drawn right now; true while any pane is still moving
+static bool PaneLayoutAnimate(std::vector<std::pair<int, D2D1_RECT_F>>& rects, const D2D1_RECT_F& area) {
+    Tab& tb = TB();
+    std::wstring key = DualMode() ? SplitFormat(g_split) : L"one";
+    for (auto& pr : rects) key += L"|" + std::to_wstring(tb.pane[pr.first].id);
+    bool instant = AnimScale() <= 0 || g_drag == Drag::PaneSplit || tb.id != g_paneAnimTab || !RectSame(area, g_paneAnimArea) || g_paneAnim.empty();
+    bool changed = key != g_paneAnimKey;
+    D2D1_RECT_F prev = area;
+    auto pa = g_paneAnim.find(g_paneAnimActive);
+    if (pa != g_paneAnim.end()) prev = R(pa->second.r[0].Value(), pa->second.r[1].Value(), pa->second.r[2].Value(), pa->second.r[3].Value());
+    std::map<int, PaneAnim> next;
+    for (auto& [slot, rc] : rects) {
+        int id = tb.pane[slot].id;
+        auto it = g_paneAnim.find(id);
+        PaneAnim a = it != g_paneAnim.end() ? it->second : PaneAnim{};
+        float v[4] = {rc.left, rc.top, rc.right, rc.bottom};
+        if (instant || (!changed && it != g_paneAnim.end() && !a.r[0].Moving() && !a.r[1].Moving() && !a.r[2].Moving() && !a.r[3].Moving())) {
+            for (int k = 0; k < 4; ++k) a.r[k].Jump(v[k]);
+        } else if (changed) {
+            if (it == g_paneAnim.end()) {
+                D2D1_RECT_F sd = PaneSeed(rc, prev);
+                a.r[0].Jump(sd.left); a.r[1].Jump(sd.top); a.r[2].Jump(sd.right); a.r[3].Jump(sd.bottom);
+            }
+            for (int k = 0; k < 4; ++k) { a.r[k].spring = true; a.r[k].Target(v[k], 300); }
+        }
+        next[id] = a;
+    }
+    g_paneAnim.swap(next);
+    g_paneAnimKey = key;
+    g_paneAnimArea = area;
+    g_paneAnimTab = tb.id;
+    g_paneAnimActive = tb.pane[tb.active].id;
+    bool moving = false;
+    for (auto& [slot, rc] : rects) {
+        const PaneAnim& a = g_paneAnim[tb.pane[slot].id];
+        D2D1_RECT_F now = R(a.r[0].Value(), a.r[1].Value(), a.r[2].Value(), a.r[3].Value());
+        if (!RectSame(now, rc)) moving = true;
+        rc = now;
+    }
+    return moving;
+}
+
 static void PaintPanes() {
     D2D1_RECT_F area = PanesArea();
     float right = area.right, top = area.top, bottom = area.bottom;
     Tab& tb = TB();
     for (int i = 0; i < kMaxPanes; ++i)
         if (!SlotVisible(i)) tb.pane[i].rcPane = tb.pane[i].rcList = tb.pane[i].rcHeader = R(0, 0, 0, 0);
-    if (!DualMode()) {
-        PaintPane(tb.pane[tb.active], tb.active, area, true);
-    } else {
-        SplitGeom geo = SplitGeometry(area);
-        float cap = PaneCaptionH();
-        for (auto& [slot, rc] : geo.panes) {
-            bool act = tb.active == slot;
-            D2D1_RECT_F body = rc;
-            if (cap > 0) {
-                PaintPaneCaption(slot, R(rc.left, rc.top, rc.right, rc.top + cap), act);
-                body.top += cap;
-            }
-            PaintPane(tb.pane[slot], slot, body, act);
+    SplitGeom geo;
+    if (DualMode()) geo = SplitGeometry(area);
+    else geo.panes = {{tb.active, area}};
+    auto rects = geo.panes;
+    bool moving = PaneLayoutAnimate(rects, area);
+    if (moving) {
+        // while panes slide, the gaps between them show the window behind
+        g_cv.Fill(area, SidebarColor());
+        g_rt->PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+    float cap = PaneCaptionH();
+    for (auto& [slot, rc] : rects) {
+        bool act = tb.active == slot;
+        if (rc.right - rc.left < 48 || rc.bottom - rc.top < 60) {   // still opening (or nearly closed): just its surface
+            Pane& p = tb.pane[slot];
+            p.rcPane = rc;
+            p.rcList = p.rcHeader = R(0, 0, 0, 0);
+            g_cv.Fill(rc, MainColor());
+            continue;
         }
+        D2D1_RECT_F body = rc;
+        if (cap > 0) {
+            PaintPaneCaption(slot, R(rc.left, rc.top, rc.right, rc.top + cap), act);
+            body.top += cap;
+        }
+        PaintPane(tb.pane[slot], slot, body, act);
+    }
+    if (moving) g_rt->PopAxisAlignedClip();
+    if (DualMode()) {
         bool dragging = g_drag == Drag::PaneSplit;
-        for (auto& d : geo.divs) {
+        if (!moving) for (auto& d : geo.divs) {
             ZoneKind k = d.vertical ? ZPaneSplitter : ZPaneSplitterH;
             g_cv.Fill(d.rc, SidebarColor());
             AddZone(k, d.idx, d.rc);
@@ -3549,14 +3827,14 @@ static void PaintPanes() {
         }
         // the active pane's accent bar along its top edge slides over when you switch panes
         D2D1_RECT_F ar{};
-        for (auto& [slot, rc] : geo.panes) if (slot == tb.active) ar = rc;
+        for (auto& [slot, rc] : rects) if (slot == tb.active) ar = rc;
         int n = SplitCount(g_split);
         bool settled = g_aBar[0].Value() == g_aBar[0].to && g_aBar[1].Value() == g_aBar[1].to && g_aBar[2].Value() == g_aBar[2].to;
-        if (g_barPanes == n && g_barSlot >= 0 && g_barSlot != tb.active) {
+        if (!moving && g_barPanes == n && g_barSlot >= 0 && g_barSlot != tb.active) {
             g_aBar[0].Target(ar.left, 180);
             g_aBar[1].Target(ar.top, 180);
             g_aBar[2].Target(ar.right, 180);
-        } else if (g_barPanes != n || g_barSlot < 0 || settled) {   // (resizing, dragging a divider: follow at once)
+        } else if (moving || g_barPanes != n || g_barSlot < 0 || settled) {   // (resizing, dragging a divider, panes moving: follow at once)
             g_aBar[0].Jump(ar.left);
             g_aBar[1].Jump(ar.top);
             g_aBar[2].Jump(ar.right);
@@ -3712,6 +3990,43 @@ static void TabSplitDrop() {
 }
 
 // ============================================================ status bar
+// ---- transfers: progress bars glide to each new value instead of jumping, and a file hops between two
+// folders while a copy or move runs (from the animation hub: File hop)
+static std::map<int, Anim> g_aJobFrac;
+static float SmoothProgress(int jobId, float frac) {
+    Anim& a = g_aJobFrac[jobId];
+    if (!a.init || frac < a.to) a.Jump(frac);
+    else a.Target(frac, 420);
+    if (g_aJobFrac.size() > 64) g_aJobFrac.clear();
+    return a.Value();
+}
+constexpr UINT_PTR TIMER_HOP = 41;
+static void PaintFileHop(float x, float cy, JobKind kind) {
+    DWORD now = GetTickCount();
+    float sc = std::max(0.5f, AnimScale());
+    float period = 1100 * sc;
+    D2D1_COLOR_F fc = Alpha(g_theme.subtext, 0.75f);
+    // two folders: a tab on top, a body below
+    auto folder = [&](float fx) {
+        g_cv.FillRound(R(fx, cy - 5, fx + 5, cy - 2), 1, fc);
+        g_cv.FillRound(R(fx, cy - 3, fx + 11, cy + 5), 1.5f, fc);
+    };
+    folder(x);
+    folder(x + 24);
+    for (int i = 0; i < 2; ++i) {
+        float p = std::fmod((now % 100000) / period + i * 0.5f, 1.0f);
+        float px = x + 3 + 20 * p, py = cy - 3 - std::sin(p * 3.14159f) * 9;
+        float a = p < 0.12f ? p / 0.12f : p > 0.88f ? (1 - p) / 0.12f : 1;
+        D2D1_MATRIX_3X2_F old;
+        g_rt->GetTransform(&old);
+        g_rt->SetTransform(D2D1::Matrix3x2F::Rotation(p * 180, D2D1::Point2F(px + 2.5f, py + 3)) * old);
+        g_cv.FillRound(R(px, py, px + 5, py + 6), 1, Alpha(kind == JobKind::Move ? Mix(g_theme.accent, g_theme.text, 0.25f) : g_theme.accent, a));
+        g_rt->SetTransform(old);
+    }
+    // keep it moving at a light ~30 frames a second (not the full animation rate) while the copy runs
+    if (g_hwnd) SetTimer(g_hwnd, TIMER_HOP, 33, nullptr);
+}
+
 static void PaintStatus() {
     float top = g_H - kStatusH;
     D2D1_RECT_F r = R(0, top, g_W, g_H);
@@ -3777,7 +4092,28 @@ static void PaintStatus() {
             left += L"   ·   focus: " + (t.focusLabel.empty() ? t.focusFilter : t.focusLabel) + L" (" + WithCommas(outside) + L" not shown, Esc)";
         }
     }
-    g_cv.Text(left, g_fSmall, R(14, top, g_W * 0.6f, g_H), g_statusMsg.empty() ? g_theme.subtext : g_theme.text);
+    if (!g_statusMsg.empty()) {
+        // a new message slides up into place; "Copied …" gets a check mark that draws itself (hub: Copy to check)
+        float k = Since(g_statusAt, 220);
+        float dy = (1 - k) * 8, x = 14;
+        PushFade(R(0, top, g_W * 0.6f, g_H), 0.2f + 0.8f * k);
+        if (g_statusMsg.rfind(L"Copied", 0) == 0) {
+            float c = Since(g_statusAt, 360);
+            float cx = x + 7, cy = (top + g_H) / 2 + dy;
+            float pop = 1 + 0.25f * std::sin(std::min(1.0f, c * 1.6f) * 3.14159f);
+            g_cv.Circle(cx, cy, 7.5f * pop, Alpha(Rgb(0x30A46C), 0.22f));
+            D2D1_POINT_2F p0 = D2D1::Point2F(cx - 3.5f, cy + 0.2f), p1 = D2D1::Point2F(cx - 1, cy + 2.8f), p2 = D2D1::Point2F(cx + 3.8f, cy - 2.6f);
+            float a1 = std::clamp(c * 2.2f, 0.0f, 1.0f), a2 = std::clamp(c * 2.2f - 1, 0.0f, 1.0f);
+            g_cv.br->SetColor(Rgb(0x30A46C));
+            g_rt->DrawLine(p0, D2D1::Point2F(p0.x + (p1.x - p0.x) * a1, p0.y + (p1.y - p0.y) * a1), g_cv.br, 1.6f);
+            if (a2 > 0) g_rt->DrawLine(p1, D2D1::Point2F(p1.x + (p2.x - p1.x) * a2, p1.y + (p2.y - p1.y) * a2), g_cv.br, 1.6f);
+            x += 22;
+        }
+        g_cv.Text(left, g_fSmall, R(x, top + dy, g_W * 0.6f, g_H + dy), g_theme.text);
+        PopFade();
+    } else {
+        g_cv.Text(left, g_fSmall, R(14, top, g_W * 0.6f, g_H), g_theme.subtext);
+    }
     // right side: transfer queue status when there is any, otherwise keyboard hints
     auto jobs = QueueSnapshot();
     const JobInfo* cur = nullptr;
@@ -3800,12 +4136,19 @@ static void PaintStatus() {
         } else {
             q = L"Transfers done";
         }
-        float tw = MeasureWidth(q, g_fSmall) + 24 + (frac >= 0 ? 70 : 0);
+        bool hop = cur && cur->state == JobState::Running && AnimScale() > 0;
+        float tw = MeasureWidth(q, g_fSmall) + 24 + (frac >= 0 ? 70 : 0) + (hop ? 40 : 0);
         D2D1_RECT_F zr = R(g_W - 14 - tw, top + 3, g_W - 8, g_H - 3);
         AddZone(ZQueueStatus, -1, zr);
         if (Hot(ZQueueStatus) || g_queueOpen) g_cv.FillRound(zr, 5, g_theme.hover);
         float x0 = zr.left + 8;
+        if (hop) {
+            // a little file hopping from one folder to the other while a transfer runs (hub: File hop)
+            PaintFileHop(x0, (top + g_H) / 2 + 1, cur->kind);
+            x0 += 40;
+        }
         if (frac >= 0) {
+            frac = SmoothProgress(cur->id, frac);
             D2D1_RECT_F bar = R(x0, (top + g_H) / 2 - 2, x0 + 60, (top + g_H) / 2 + 2);
             g_cv.FillRound(bar, 2, g_theme.surfaceStrong);
             g_cv.FillRound(R(bar.left, bar.top, bar.left + 60 * std::clamp(frac, 0.02f, 1.0f), bar.bottom), 2, g_theme.accent);
@@ -3814,21 +4157,26 @@ static void PaintStatus() {
         g_cv.Text(q, g_fSmall, R(x0, top, zr.right - 6, g_H), g_theme.text);
         return;
     }
-    std::wstring hints = DualMode() ? L"Tab switch pane   ·   F5 copy   ·   F6 move   ·   Space quick look   ·   Ctrl+G jump"
-                                    : L"Space quick look   ·   Ctrl+G jump to folder   ·   Ctrl+K search   ·   F2 rename";
+    std::wstring hints = DualMode() ? L"Tab switch pane   ·   F5 copy   ·   F6 move   ·   Space quick look   ·   Ctrl+Shift+P all actions"
+                                    : L"Space quick look   ·   Ctrl+G jump to folder   ·   Ctrl+K search   ·   Ctrl+Shift+P all actions";
     g_cv.Text(hints, g_fSmallRight, R(g_W * 0.4f, top, g_W - 14, g_H), Alpha(g_theme.subtext, 0.75f));
 }
 
 // ============================================================ transfer queue panel
 static void PaintQueuePanel() {
-    if (!g_queueOpen) return;
+    static bool shown = false;
+    if (!g_queueOpen) { shown = false; return; }
     auto jobs = QueueSnapshot();
-    if (jobs.empty()) { g_queueOpen = false; return; }
+    if (jobs.empty()) { g_queueOpen = false; shown = false; return; }
+    if (!shown) { g_queueOpenedAt = GetTickCount(); shown = true; }
     size_t show = std::min<size_t>(jobs.size(), 6);
     float w = std::min(460.0f, g_W - 40), rowH = 64, headH = 40, footH = 36;
     float h = headH + show * rowH + footH;
-    float right = g_W - 12, bottom = g_H - StatusH() - 10;
+    // the card rises out of the status bar when it opens (hub: Drawer push)
+    float rise = Since(g_queueOpenedAt, 230);
+    float right = g_W - 12, bottom = g_H - StatusH() - 10 + (1 - rise) * 18;
     D2D1_RECT_F card = R(right - w, bottom - h, right, bottom);
+    PushFade(R(card.left - 10, card.top - 10, card.right + 10, card.bottom + 10), rise);
     // shadow + card
     g_cv.FillRound(R(card.left - 1, card.top + 2, card.right + 1, card.bottom + 4), 12, Rgb(0x000000, 0.25f));
     g_cv.FillRound(card, 10, g_theme.surface);
@@ -3864,6 +4212,7 @@ static void PaintQueuePanel() {
         if (!j.current.empty() && j.state == JobState::Running) sub += L"  ·  " + j.current;
         g_cv.Text(sub, g_fSmall, R(row.left + 6, row.top + 26, row.right - 80, row.top + 44), g_theme.subtext);
         float frac = j.totalBytes ? (float)((double)j.doneBytes / (double)j.totalBytes) : (j.state == JobState::Done ? 1.0f : 0.0f);
+        frac = SmoothProgress(j.id, frac);
         D2D1_RECT_F bar = R(row.left + 6, row.top + 48, row.right - 80, row.top + 52);
         g_cv.FillRound(bar, 2, g_theme.surfaceStrong);
         D2D1_COLOR_F bc = j.state == JobState::Failed || j.errors ? Rgb(0xF5A524) : j.state == JobState::Cancelled ? g_theme.subtext : g_theme.accent;
@@ -3884,6 +4233,7 @@ static void PaintQueuePanel() {
     AddZone(ZQueueClear, -1, clear);
     if (Hot(ZQueueClear)) g_cv.FillRound(clear, 5, g_theme.hover);
     g_cv.Text(L"Clear finished", g_fSmall, R(clear.left + 8, clear.top, clear.right, clear.bottom), g_theme.accent);
+    PopFade();
 }
 
 static void Paint() {
@@ -4153,9 +4503,17 @@ static void AppMenu(POINT pt) {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)view, L"View");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)look, L"Appearance");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    HMENU help = CreatePopupMenu();
+    AppendMenuW(help, MF_STRING, 44, L"Command palette\tCtrl+Shift+P");
+    AppendMenuW(help, MF_STRING, 45, L"Take the tour");
+    AppendMenuW(help, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(help, MF_STRING, 24, L"Check for updates");
+    AppendMenuW(help, MF_STRING, 22, L"About Strata");
+    MenuIcon(help, 44, 0xE756);
+    MenuIcon(help, 45, 0xE897);
+    AppendMenuW(m, MF_STRING, 44, L"Command palette\tCtrl+Shift+P");
     AppendMenuW(m, MF_STRING, 23, L"Settings\tCtrl+,");
-    AppendMenuW(m, MF_STRING, 24, L"Check for updates");
-    AppendMenuW(m, MF_STRING, 22, L"About Strata");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)help, L"Help");
     MenuIcon(m, 1, 0xE710);    // add
     MenuIcon(m, 2, 0xE777);    // restore
     MenuIcon(m, 3, 0xE7A7);    // undo
@@ -4165,8 +4523,9 @@ static void AppMenu(POINT pt) {
     MenuIcon(m, 42, 0xE71C);   // filter
     MenuIcon(m, 43, 0xE90F);   // repair
     MenuIcon(m, 23, 0xE713);   // settings
-    MenuIcon(m, 24, 0xE895);   // sync
-    MenuIcon(m, 22, 0xE946);   // info
+    MenuIcon(m, 44, 0xE756);   // command palette
+    MenuIcon(help, 24, 0xE895);   // sync
+    MenuIcon(help, 22, 0xE946);   // info
     {
         MENUITEMINFOW mi{sizeof(mi)};
         mi.fMask = MIIM_DATA;
@@ -4174,6 +4533,8 @@ static void AppMenu(POINT pt) {
         SetMenuItemInfoW(m, 10, TRUE, &mi);
         mi.dwItemData = 0xE790;   // color
         SetMenuItemInfoW(m, 11, TRUE, &mi);
+        mi.dwItemData = 0xE897;   // help
+        SetMenuItemInfoW(m, 15, TRUE, &mi);
     }
     UINT cmd = ThemedMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN, pt.x, pt.y, g_hwnd);
     DestroyMenu(m);
@@ -4199,6 +4560,8 @@ static void AppMenu(POINT pt) {
         case 36: g_config.showCommandBar = !g_config.showCommandBar; ConfigSave(); break;
         case 35: g_config.stackVersions = !g_config.stackVersions; ConfigSave(); for (auto& tb_ : g_tabs) for (auto& pn : tb_.pane) BuildView(pn); break;
         case 40: JumpOpen(); break;
+        case 44: PaletteOpen(); break;
+        case 45: MainStartTour(); break;
         case 41: ChangedMenu(MenuPointBelowSearch()); break;
         case 42: FocusFilterMenu(MenuPointBelowSearch()); break;
         case 43: ToolsMenu(MenuPointBelowSearch()); break;
@@ -4967,7 +5330,7 @@ static void SetFocusTo(Focus f) {
     bool caret = f != Focus::List;
     if (caret && !g_caretTimer) { SetTimer(g_hwnd, TIMER_CARET, GetCaretBlinkTime(), nullptr); g_caretTimer = true; }
     if (!caret && g_caretTimer) { KillTimer(g_hwnd, TIMER_CARET); g_caretTimer = false; }
-    g_pathInput.caretOn = T().filter.caretOn = g_renameInput.caretOn = g_jump.input.caretOn = true;
+    g_pathInput.caretOn = T().filter.caretOn = g_renameInput.caretOn = g_jump.input.caretOn = g_pal.input.caretOn = true;
     Redraw();
 }
 
@@ -5048,6 +5411,8 @@ static void StackSet(Pane& t, int item, bool open) {
     bool isOpen = t.openStacks.count(key) != 0;
     if (open == isOpen) return;
     if (open) t.openStacks.insert(key); else t.openStacks.erase(key);
+    t.stackAnimHead = open ? head : -1;
+    t.stackAnimAt = open ? GetTickCount() : 0;
     BuildView(t);
     for (int v = 0; v < (int)t.view.size(); ++v) if (t.view[v] == head) { t.focus = v; if (!open) SelectOnly(t, v); }
     Redraw();
@@ -5289,7 +5654,7 @@ static bool GlobalShortcut(UINT vk, bool ctrl, bool shift, bool alt) {
             case 'Z': if (!shift) { Undo(); return true; } break;
             case 'G': if (shift) ToggleGrid(); else JumpOpen(); return true;
             case 'S': if (shift) { ToggleSpace(); return true; } break;
-            case 'P': TogglePreview(); return true;
+            case 'P': if (shift) PaletteOpen(); else TogglePreview(); return true;   // Ctrl+Shift+P: command palette
             case 'B': g_config.showSidebar = !g_config.showSidebar; ConfigSave(); Redraw(); return true;
             case VK_OEM_5: if (shift) SplitActive(-1); else ToggleDual(); return true;   // Ctrl+backslash (Ctrl+Shift+\\ splits the pane)
             case VK_OEM_COMMA: OpenSettings(-1); return true;  // Ctrl+,
@@ -5326,6 +5691,7 @@ static bool OnInputKey(UINT vk) {
     TextInput* in = g_focus == Focus::Search ? &T().filter : g_focus == Focus::Path ? &g_pathInput : &g_renameInput;
     bool ctrl = GetKeyState(VK_CONTROL) < 0;
     if (g_focus == Focus::Jump) return JumpKey(vk);
+    if (g_focus == Focus::Palette) return PaletteKey(vk);
     if (vk == VK_ESCAPE) {
         if (g_focus == Focus::Search) {
             if (!T().filter.text.empty()) { T().filter.SetText(L""); OnFilterChanged(); }
@@ -5368,6 +5734,7 @@ static bool OnInputKey(UINT vk) {
 }
 
 static void OnKeyDown(UINT vk) {
+    if (g_tour.open) { TourKey(vk); return; }
     if (g_tabTearing && vk == VK_ESCAPE) { g_tabTearing = false; TabGhostHide(); g_drag = Drag::None; ReleaseCapture(); Redraw(); return; }
     KillTimer(g_hwnd, TIMER_CLICKRENAME);
     g_clickRenameRow = -1;
@@ -5532,6 +5899,8 @@ static void OnLButtonDown(float x, float y, bool dbl) {
     if (g_focus == Focus::Path && z.kind != ZPathBox && z.kind != ZCrumb && z.kind != ZCrumbArrow) SetFocusTo(Focus::List);
     if (g_focus == Focus::Search && z.kind != ZSearch && z.kind != ZSearchClear) SetFocusTo(Focus::List);
     if (g_jump.open && z.kind != ZJumpItem && !(z.kind == ZNone && g_overlayZoneStart != (size_t)-1)) { JumpClose(); return; }
+    if (g_tour.open && z.kind != ZTourNext && z.kind != ZTourBack && z.kind != ZTourSkip) return;   // the tour waits for its own buttons
+    if (g_pal.open && !g_tour.open && z.kind != ZPalItem && !(z.kind == ZNone && g_overlayZoneStart != (size_t)-1)) { PaletteClose(); return; }
 
     switch (z.kind) {
         case ZTab:
@@ -5551,7 +5920,7 @@ static void OnLButtonDown(float x, float y, bool dbl) {
         case ZViewSwitch: case ZUpdatePill: case ZQueueStatus: case ZQueueJobPause: case ZQueueJobCancel: case ZQueueClear: case ZQueueClose:
         case ZPreviewButton: case ZSideTag: case ZSideSaved: case ZSideRecent: case ZSideSection: case ZPreviewToggle:
         case ZCmd: case ZStack: case ZFocusChip: case ZFocusClear: case ZJumpItem: case ZQlPrev: case ZQlNext: case ZQlClose: case ZQlOpen:
-        case ZOverlay: case ZToast: case ZToastAction: case ZToastClose:
+        case ZOverlay: case ZToast: case ZToastAction: case ZToastClose: case ZPalItem: case ZTourNext: case ZTourBack: case ZTourSkip:
             g_drag = SideReorderable(z.kind) ? Drag::SidePress : Drag::None;
             g_sideDrag = SideDrag{};
             g_dragIdx = z.idx;
@@ -5933,7 +6302,15 @@ static void OnLButtonUp(float x, float y) {
         case ZJumpItem: JumpGo(z.idx, ctrl ? 1 : 0); break;
         case ZQlPrev: QuickLookStep(-1); break;
         case ZQlNext: QuickLookStep(1); break;
-        case ZQlClose: case ZOverlay: if (g_ql.open) QuickLookShow(false); else JumpClose(); break;
+        case ZQlClose: case ZOverlay:
+            if (z.kind == ZOverlay && z.idx == 2) break;               // (the tour's dimmed background)
+            if (z.kind == ZOverlay && z.idx == 3) { PaletteClose(); break; }
+            if (g_ql.open) QuickLookShow(false); else JumpClose();
+            break;
+        case ZPalItem: PaletteRun(z.idx); break;
+        case ZTourNext: TourGo(g_tour.step + 1); break;
+        case ZTourBack: TourGo(g_tour.step - 1); break;
+        case ZTourSkip: TourClose(); break;
         case ZQlOpen: QuickLookShow(false); OpenSelection(T(), false); break;
         case ZToastAction: {
             for (auto& to : g_toasts) if (to.id == z.idx) { std::wstring f = to.folder; g_toasts.erase(std::find_if(g_toasts.begin(), g_toasts.end(), [&](const Toast& x) { return x.id == z.idx; })); Navigate(T(), f); break; }
@@ -5960,6 +6337,7 @@ static void OnLButtonUp(float x, float y) {
 }
 
 static void OnMiddleClick(float x, float y) {
+    if (g_tour.open || g_pal.open) return;
     Zone z = HitZoneTop(x, y);
     if (z.pane >= 0 && z.pane != TB().active) SetActivePane(z.pane);
     Pane& t = T();
@@ -5982,6 +6360,7 @@ static void OnMiddleClick(float x, float y) {
 }
 
 static void OnRightClick(float x, float y) {
+    if (g_tour.open || g_pal.open) return;
     Zone z = HitZoneTop(x, y);
     POINT pt{(LONG)(x * g_scale), (LONG)(y * g_scale)};
     ClientToScreen(g_hwnd, &pt);
@@ -6012,6 +6391,8 @@ static void OnRightClick(float x, float y) {
 }
 
 static void OnWheel(float x, float y, int delta) {
+    if (g_tour.open) return;
+    if (g_pal.open) { PaletteWheel(delta); return; }
     if (g_ql.open) { QuickLookStep(delta > 0 ? -1 : 1); return; }
     if (g_jump.open) { int n = (int)g_jump.hits.size(); if (n) { g_jump.sel = std::clamp(g_jump.sel + (delta > 0 ? -1 : 1), 0, n - 1); Redraw(); } return; }
     Pane& t = T();
@@ -6180,6 +6561,7 @@ static void OnDrives(std::vector<DriveInfo>* d) {
 }
 
 static void OnOpDone(OpResult* r) {
+    if (!r->ok && (r->kind == OpKind::Recycle || r->kind == OpKind::Delete)) DustCancel(r->sources);   // nothing went: show the rows again
     if (!r->ok && !r->aborted && r->hr != HRESULT_FROM_WIN32(ERROR_CANCELLED) && r->hr != E_ABORT && r->hr != (HRESULT)0x80270000L /*COPYENGINE_E_USER_CANCELLED*/)
         SetStatus(L"The operation didn't complete (" + ErrorText(HRESULT_CODE(r->hr)) + L")");
     else if (r->ok) {
@@ -6973,6 +7355,8 @@ static void PaintToasts() {
 static void PaintOverlays() {
     if (g_ql.open) { g_overlayZoneStart = g_zones.size(); PaintQuickLook(); }
     else if (g_jump.open) { g_overlayZoneStart = g_zones.size(); PaintJump(); }
+    else if (g_pal.open) { g_overlayZoneStart = g_zones.size(); PaintPalette(); }
+    if (g_tour.open) { g_overlayZoneStart = g_zones.size(); PaintTour(); }
 }
 
 // ---- toasts + the "transfer finished" chime
@@ -7139,6 +7523,490 @@ static void UpdatePillClicked() {
 }
 
 // ============================================================ window chrome
+// ============================================================ command palette (Ctrl+Shift+P)
+// One box that runs any of Strata's actions by typing part of its name. Each row shows the action's
+// shortcut, so it doubles as a list of keys. It opens with a small spring and the highlight glides
+// (from the animation hub: Command search + Spring dialog).
+
+static void PaletteBuild() {
+    auto& v = g_pal.cmds;
+    v.clear();
+    auto add = [&](const wchar_t* name, const wchar_t* keys, const wchar_t* also, wchar_t glyph, std::function<void()> run, bool on = true) {
+        PalCmd c;
+        c.name = name; c.keys = keys ? keys : L""; c.also = also ? also : L""; c.glyph = glyph; c.on = on; c.run = std::move(run);
+        v.push_back(std::move(c));
+    };
+    Pane& t = T();
+    bool folder = !DriveView(t) && t.archive.empty();
+    bool sel = SelectedCount(t) > 0;
+    bool dual = DualMode();
+    // tabs and going places
+    add(L"New tab", L"Ctrl+T", L"open tab", 0xE710, [] { AddTab(T().path, true, g_active + 1); });
+    add(L"Reopen closed tab", L"Ctrl+Shift+T", L"undo close restore", 0xE777, [] { ReopenClosedTab(); }, !g_closedTabs.empty());
+    add(L"Close tab", L"Ctrl+W", nullptr, 0xE711, [] { CloseTab(g_active); });
+    add(L"Next tab", L"Ctrl+Tab", L"switch", 0xE76C, [] { ActivateTab((g_active + 1) % (int)g_tabs.size()); }, g_tabs.size() > 1);
+    add(L"Previous tab", L"Ctrl+Shift+Tab", L"switch", 0xE76B, [] { ActivateTab((g_active - 1 + (int)g_tabs.size()) % (int)g_tabs.size()); }, g_tabs.size() > 1);
+    add(L"Jump to a folder", L"Ctrl+G", L"go open recent goto", 0xE838, [] { JumpOpen(); });
+    add(L"Search", L"Ctrl+K", L"find files", 0xE721, [] { FocusSearch(); });
+    add(L"Type a path", L"Ctrl+L", L"address bar location go to", 0xE8AC, [] { BeginPathEdit(); });
+    add(L"Go back", L"Alt+Left", L"previous folder history", 0xE72B, [] { GoBack(T()); }, !t.back.empty());
+    add(L"Go forward", L"Alt+Right", L"history", 0xE72A, [] { GoForward(T()); }, !t.fwd.empty());
+    add(L"Go up to the parent folder", L"Alt+Up", L"parent", 0xE74A, [] { GoUp(T()); }, !t.path.empty());
+    add(L"Go to This PC", nullptr, L"drives computer home", 0xE7F8, [] { Navigate(T(), L""); });
+    add(L"Refresh", L"Ctrl+R", L"reload", 0xE72C, [] { Load(T(), true); });
+    // split screen
+    add(dual ? L"Turn split screen off" : L"Turn split screen on", L"Ctrl+\\", L"dual pane two panes side by side", 0xE89F, [] { ToggleDual(); });
+    add(L"Split this pane", L"Ctrl+Shift+\\", L"split screen new pane", 0xE89F, [] { SplitActive(-1); }, !dual || SplitCount(g_split) < kMaxPanes);
+    add(L"Close this pane", L"Ctrl+Shift+W", L"split screen", 0xE711, [] { SplitClose(TB().active); }, dual);
+    add(L"Next pane", L"Tab", L"split screen switch", 0xE8AB, [] { SetActivePane(NeighborSlot(1)); }, dual);
+    static const wchar_t* kLayouts[] = {nullptr, L"Split screen: two side by side", L"Split screen: two stacked", L"Split screen: three side by side",
+                                        L"Split screen: one big, two stacked", L"Split screen: four (2 \x00D7 2)", L"Split screen: four side by side"};
+    for (int i = 1; i <= 6; ++i) add(kLayouts[i], nullptr, L"layout panes", 0xE80A, [i] { SplitApply(SplitPreset(i)); });
+    add(L"Copy to the other pane", L"F5", L"split screen", 0xE8C8, [] { TransferToOtherPane(JobKind::Copy); }, dual && sel);
+    add(L"Move to the other pane", L"F6", L"split screen", 0xE8DE, [] { TransferToOtherPane(JobKind::Move); }, dual && sel);
+    // files
+    add(L"New folder", L"Ctrl+Shift+N", L"create make directory", 0xE8F4, [] { NewFolder(); }, folder);
+    add(L"New text file", nullptr, L"create make txt", 0xE8A5, [] { NewTextFile(); }, folder);
+    add(L"Cut", L"Ctrl+X", nullptr, 0xE8C6, [] { DoCopyCut(true); }, sel && folder);
+    add(L"Copy", L"Ctrl+C", nullptr, 0xE8C8, [] { DoCopyCut(false); }, sel);
+    add(L"Paste", L"Ctrl+V", nullptr, 0xE77F, [] { DoPaste(T().path); }, folder);
+    add(L"Rename", L"F2", L"batch rename", 0xE8AC, [] { BeginRename(); }, sel && folder);
+    add(L"Delete (to the Recycle Bin)", L"Del", L"remove trash", 0xE74D, [] { DoDelete(false); }, sel && folder);
+    add(L"Delete for good", L"Shift+Del", L"permanently remove", 0xE74D, [] { DoDelete(true); }, sel && folder);
+    add(L"Undo", L"Ctrl+Z", nullptr, 0xE7A7, [] { Undo(); }, !g_undo.empty());
+    add(L"Select all", L"Ctrl+A", nullptr, 0xE8B3, [] { Pane& p = T(); for (int i : p.view) p.sel[i] = 1; });
+    add(L"Copy path", L"Ctrl+Shift+C", L"clipboard location", 0xE8C8, [] { Pane& p = T(); auto ps = SelectedPaths(p); if (ps.empty() && !p.path.empty()) ps = {p.path}; CopyPathsToClipboard(ps); });
+    add(L"Properties", L"Alt+Enter", L"details info", 0xE946, [] { Pane& p = T(); auto ps = SelectedPaths(p); if (ps.empty() && !p.path.empty()) ps = {p.path}; if (!ps.empty()) ShowProperties(g_hwnd, ps); });
+    add(L"Quick look", L"Space", L"preview peek", 0xE7B3, [] { QuickPreview(); }, sel || T().focus >= 0);
+    add(IsPinned(t.path) ? L"Unpin this folder" : L"Pin this folder to the sidebar", nullptr, L"favorite bookmark", 0xE718, [] { TogglePin(T().path); }, !t.path.empty() && t.archive.empty());
+    // view
+    add(L"Preview panel", L"Ctrl+P", L"show hide", 0xE8A1, [] { TogglePreview(); });
+    add(L"Sidebar", L"Ctrl+B", L"show hide", 0xE700, [] { g_config.showSidebar = !g_config.showSidebar; ConfigSave(); });
+    add(L"Grid view", L"Ctrl+Shift+G", L"thumbnails icons tiles", 0xE80A, [] { ToggleGrid(); });
+    add(L"Space view (what's taking up room)", L"Ctrl+Shift+S", L"treemap size disk", 0xE9F9, [] { ToggleSpace(); });
+    add(g_config.showHidden ? L"Hide hidden items" : L"Show hidden items", L"Ctrl+H", nullptr, 0xE7B3, [] {
+        g_config.showHidden = !g_config.showHidden; ConfigSave(); for (auto& tb_ : g_tabs) for (auto& pn : tb_.pane) BuildView(pn); });
+    add(g_config.showExtensions ? L"Hide file extensions" : L"Show file extensions", nullptr, nullptr, 0xE8A5, [] { g_config.showExtensions = !g_config.showExtensions; ConfigSave(); });
+    add(L"Command bar", nullptr, L"toolbar show hide", 0xE8FD, [] { g_config.showCommandBar = !g_config.showCommandBar; ConfigSave(); });
+    add(L"What changed", L"Ctrl+Shift+H", L"recent new modified since", 0xE81C, [] { ChangedMenu(MenuPointBelowSearch()); });
+    add(L"Focus filter (only PDFs, images \x2026)", L"Ctrl+Shift+F", L"filter type", 0xE71C, [] { FocusFilterMenu(MenuPointBelowSearch()); });
+    // tools
+    add(L"Compare the two panes", L"Ctrl+Shift+D", L"diff folders", 0xE8F1, [] { ToggleCompare(); }, dual);
+    add(L"Find duplicates", L"Ctrl+Shift+U", L"same files copies", 0xE8C8, [] { StartDupes(T()); }, !T().path.empty());
+    add(L"Make a zip", L"Ctrl+Shift+A", L"compress archive", 0xE7B8, [] { MakeZip(); }, folder);
+    add(L"Extract all", L"Ctrl+Shift+X", L"unzip archive", 0xE7B8, [] { ExtractAll(false); });
+    add(L"Open a terminal here", L"Ctrl+`", L"command prompt powershell console", 0xE756, [] { TerminalHere(false); });
+    add(L"Open a terminal here as administrator", L"Ctrl+Shift+`", L"admin elevated", 0xE756, [] { TerminalHere(true); });
+    for (int i = 0; i < (int)g_config.actions.size(); ++i) {
+        std::wstring keys = i < 9 ? L"Ctrl+Alt+" + std::to_wstring(i + 1) : L"";
+        PalCmd c;
+        c.name = g_config.actions[i].name; c.keys = keys; c.also = L"action custom"; c.glyph = 0xE945;
+        c.run = [i] { RunAction(i); };
+        v.push_back(std::move(c));
+    }
+    add(L"Transfers", L"Ctrl+J", L"copy queue progress", 0xE896, [] { g_queueOpen = true; g_queueTouched = true; }, !QueueSnapshot().empty());
+    // Strata
+    add(L"Settings", L"Ctrl+,", L"options preferences", 0xE713, [] { OpenSettings(-1); });
+    for (int i = 0; i < kThemePresetCount; ++i) {
+        std::wstring nm = std::wstring(L"Theme: ") + kThemePresets[i].name;
+        PalCmd c;
+        c.name = nm; c.also = L"appearance look color dark light"; c.glyph = 0xE790;
+        c.run = [i] { g_config.theme = kThemePresets[i].id; ConfigSave(); ApplyTheme(); };
+        v.push_back(std::move(c));
+    }
+    add(L"Animations: on", nullptr, L"motion smooth", 0xE945, [] { g_config.animation = L"smooth"; ConfigSave(); }, g_config.animation != L"smooth");
+    add(L"Animations: off", nullptr, L"motion none reduce", 0xE945, [] { g_config.animation = L"none"; ConfigSave(); }, g_config.animation != L"none");
+    add(L"Take the tour", nullptr, L"help welcome intro guide", 0xE897, [] { MainStartTour(); });
+    add(L"Check for updates", nullptr, L"update upgrade version", 0xE895, [] { AutoUpdateCheckNow(); g_manualUpdateCheck = true; SetStatus(L"Checking for updates\x2026"); });
+    add(L"About Strata", nullptr, L"version help", 0xE946, [] { OpenSettings(PageAbout); });
+}
+
+// How well `q` matches a command: every word has to be found in its name (as a run of letters, or as letters in
+// order) or in its other words. -1 when it doesn't match. `hl` gets the matched parts of the name.
+static int PalScore(const PalCmd& c, const std::wstring& q, std::vector<std::pair<size_t, size_t>>& hl) {
+    std::wstring name = ToLower(c.name), also = ToLower(c.also), keys = ToLower(c.keys);
+    int score = 0;
+    size_t i = 0;
+    while (i < q.size()) {
+        while (i < q.size() && q[i] == L' ') ++i;
+        size_t j = q.find(L' ', i);
+        if (j == std::wstring::npos) j = q.size();
+        if (j <= i) break;
+        std::wstring w = q.substr(i, j - i);
+        i = j;
+        size_t at = std::wstring::npos;
+        for (size_t p = name.find(w); p != std::wstring::npos; p = name.find(w, p + 1))
+            if (p == 0 || !iswalnum(name[p - 1])) { at = p; break; }
+        if (at != std::wstring::npos) { score += at == 0 ? 40 : 30; hl.push_back({at, w.size()}); continue; }
+        at = name.find(w);
+        if (at != std::wstring::npos) { score += 18; hl.push_back({at, w.size()}); continue; }
+        if (also.find(w) != std::wstring::npos) { score += 12; continue; }
+        if (keys == w || (w.size() > 2 && keys.find(w) != std::wstring::npos)) { score += 10; continue; }
+        // letters in order ("nf" finds "New folder"), starting at a word
+        std::vector<std::pair<size_t, size_t>> part;
+        size_t p = 0, k = 0;
+        while (k < w.size() && p < name.size()) {
+            if (name[p] == w[k]) { part.push_back({p, 1}); ++k; }
+            ++p;
+        }
+        if (k < w.size() || part.empty() || (part[0].first != 0 && iswalnum(name[part[0].first - 1]))) return -1;
+        score += 6;
+        hl.insert(hl.end(), part.begin(), part.end());
+    }
+    if (!c.on) score -= 25;            // what can't run here goes lower
+    return score - (int)c.name.size() / 12;
+}
+
+static void PaletteRefresh() {
+    std::wstring q = ToLower(g_pal.input.text);
+    g_pal.hits.clear();
+    for (int i = 0; i < (int)g_pal.cmds.size(); ++i) {
+        PalHit h{i, 0, {}};
+        if (!q.empty() && q.find_first_not_of(L' ') != std::wstring::npos) {
+            h.score = PalScore(g_pal.cmds[i], q, h.hl);
+            if (h.score < 0) continue;
+        } else if (!g_pal.cmds[i].on) {
+            h.score = -1;   // (with nothing typed: everything, in order, what can't run here last)
+        }
+        g_pal.hits.push_back(std::move(h));
+    }
+    std::stable_sort(g_pal.hits.begin(), g_pal.hits.end(), [](const PalHit& a, const PalHit& b) { return a.score > b.score; });
+    g_pal.sel = 0;
+    g_pal.top = 0;
+    g_pal.selY.Jump(0);
+    Redraw();
+}
+
+static void PaletteOpen() {
+    if (g_tabs.empty()) return;
+    if (g_ql.open) QuickLookShow(false);
+    if (g_jump.open) JumpClose();
+    if (g_focus == Focus::Rename) CommitRename(true);
+    PaletteBuild();
+    g_pal.open = true;
+    g_pal.openedAt = GetTickCount();
+    g_pal.input.SetText(L"");
+    PaletteRefresh();
+    SetFocusTo(Focus::Palette);
+}
+static void PaletteClose() {
+    if (!g_pal.open) return;
+    g_pal.open = false;
+    SetFocusTo(Focus::List);
+}
+static void PaletteRun(int i) {
+    if (i < 0 || i >= (int)g_pal.hits.size()) return;
+    PalCmd c = g_pal.cmds[g_pal.hits[i].cmd];
+    PaletteClose();
+    if (!c.on) { SetStatus(c.name + L" isn't available here"); return; }
+    if (c.run) c.run();
+    Redraw();
+}
+static void PaletteSelect(int i) {
+    int n = (int)g_pal.hits.size();
+    if (!n) return;
+    g_pal.sel = std::clamp(i, 0, n - 1);
+    int oldTop = g_pal.top;
+    if (g_pal.sel < g_pal.top) g_pal.top = g_pal.sel;
+    if (g_pal.sel >= g_pal.top + kPalRows) g_pal.top = g_pal.sel - kPalRows + 1;
+    if (g_pal.top != oldTop) g_pal.selY.Jump((float)(g_pal.sel - g_pal.top));
+    else g_pal.selY.Target((float)(g_pal.sel - g_pal.top), 110);
+    Redraw();
+}
+static bool PaletteKey(UINT vk) {
+    bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+    int n = (int)g_pal.hits.size();
+    switch (vk) {
+        case VK_ESCAPE: PaletteClose(); return true;
+        case VK_RETURN: PaletteRun(g_pal.sel); return true;
+        case VK_DOWN: if (n) PaletteSelect(g_pal.sel + 1 < n ? g_pal.sel + 1 : 0); return true;
+        case VK_UP: if (n) PaletteSelect(g_pal.sel > 0 ? g_pal.sel - 1 : n - 1); return true;
+        case VK_TAB: if (n) PaletteSelect(shift ? (g_pal.sel > 0 ? g_pal.sel - 1 : n - 1) : (g_pal.sel + 1 < n ? g_pal.sel + 1 : 0)); return true;
+        case VK_NEXT: PaletteSelect(g_pal.sel + kPalRows); return true;
+        case VK_PRIOR: PaletteSelect(g_pal.sel - kPalRows); return true;
+        default: break;
+    }
+    if (ctrl && shift && vk == 'P') { PaletteClose(); return true; }
+    bool handled = false;
+    bool changed = g_pal.input.OnKey(g_hwnd, vk, handled);
+    if (changed) PaletteRefresh();
+    else Redraw();
+    return true;
+}
+static void PaletteWheel(int delta) {
+    int n = (int)g_pal.hits.size();
+    if (!n) return;
+    int maxTop = std::max(0, n - kPalRows);
+    g_pal.top = std::clamp(g_pal.top + (delta > 0 ? -3 : 3), 0, maxTop);
+    g_pal.sel = std::clamp(g_pal.sel, g_pal.top, std::min(n - 1, g_pal.top + kPalRows - 1));
+    g_pal.selY.Jump((float)(g_pal.sel - g_pal.top));
+    Redraw();
+}
+
+// A shortcut drawn as little keys: "Ctrl" "Shift" "P"; returns the width used (drawn right-aligned at `right`)
+static float DrawKeys(const std::wstring& keys, float right, float cy, float alpha) {
+    if (keys.empty()) return 0;
+    std::vector<std::wstring> parts;
+    size_t i = 0;
+    while (i <= keys.size()) {
+        size_t j = keys.find(L'+', i + 1);   // (a key can itself be "+")
+        if (j == std::wstring::npos) j = keys.size();
+        parts.push_back(keys.substr(i, j - i));
+        i = j + 1;
+    }
+    float x = right;
+    for (int k = (int)parts.size() - 1; k >= 0; --k) {
+        float w = std::max(20.0f, MeasureWidth(parts[k], g_fSmall) + 12);
+        D2D1_RECT_F r = R(x - w, cy - 10, x, cy + 10);
+        g_cv.FillRound(r, 4, Alpha(g_theme.text, 0.07f * alpha));
+        g_cv.StrokeRound(r, 4, Alpha(g_theme.divider, alpha), 1);
+        g_cv.Text(parts[k], g_fCenter == nullptr ? g_fSmall : g_fSmall, R(r.left + 6, r.top, r.right, r.bottom), Alpha(g_theme.subtext, alpha));
+        x -= w + 4;
+    }
+    return right - x;
+}
+
+static void PaintPalette() {
+    float a = Since(g_pal.openedAt, 150);
+    // the card springs in from a little below (hub: Spring dialog)
+    float sc = AnimScale(), spring = 1;
+    if (sc > 0) {
+        float k = (GetTickCount() - g_pal.openedAt) / (340.0f * sc);
+        if (k < 1) { spring = EaseSpring(k); AnimKick((1 - k) * 340 * sc); }
+    }
+    D2D1_RECT_F all = R(0, 0, g_W, g_H);
+    g_cv.Fill(all, Rgb(0x000000, 0.30f * a));
+    AddZone(ZOverlay, 3, all);
+    float w = std::min(640.0f, g_W - 40);
+    float x = (g_W - w) / 2, top = kTitleH + 22;
+    float rowH = 40, inputH = 54, footH = 34;
+    int n = (int)g_pal.hits.size();
+    int rows = std::max(1, std::min(n, kPalRows));
+    D2D1_RECT_F card = R(x, top, x + w, top + inputH + rows * rowH + footH + 10);
+    D2D1_MATRIX_3X2_F old;
+    g_rt->GetTransform(&old);
+    float s = 0.94f + 0.06f * spring;
+    g_rt->SetTransform(D2D1::Matrix3x2F::Scale(s, s, D2D1::Point2F(g_W / 2, top)) * D2D1::Matrix3x2F::Translation(0, (1 - spring) * 26) * old);
+    PushFade(all, a);
+    CardShadow(card, 12, 1);
+    g_cv.FillRound(card, 12, CardColor());
+    g_cv.StrokeRound(card, 12, g_theme.divider, 1);
+    AddZone(ZNone, -1, card);
+    g_cv.Glyph(0xE756, g_fIcon, R(card.left + 14, card.top, card.left + 40, card.top + inputH), g_theme.accent);
+    D2D1_RECT_F ib = R(card.left + 48, card.top + 8, card.right - 16, card.top + inputH - 8);
+    if (g_pal.input.text.empty())
+        g_cv.Text(L"Type what you want to do \x2014 \"split\", \"zip\", \"hidden\", \"theme\" \x2026", g_fUi, ib, Alpha(g_theme.subtext, 0.8f));
+    g_pal.input.Draw(g_cv, g_fInput, ib, g_theme.text, Alpha(g_theme.accent, 0.35f), g_theme.text, g_focus == Focus::Palette);
+    g_cv.Fill(R(card.left + 12, card.top + inputH, card.right - 12, card.top + inputH + 0.5f), g_theme.divider);
+    float y0 = card.top + inputH + 5;
+    if (!n) g_cv.Text(L"Nothing matches \x2014 try another word", g_fUi, R(card.left + 24, y0, card.right - 16, y0 + rowH), g_theme.subtext);
+    if (n) {
+        float hy = y0 + g_pal.selY.Value() * rowH;
+        D2D1_RECT_F hr = R(card.left + 6, hy, card.right - 6, hy + rowH - 2);
+        g_cv.FillRound(hr, 8, Alpha(g_theme.accent, 0.16f));
+        g_cv.FillRound(R(hr.left, hr.top + 11, hr.left + 3, hr.bottom - 11), 1.5f, g_theme.accent);
+    }
+    for (int r = 0; r < kPalRows && g_pal.top + r < n; ++r) {
+        int i = g_pal.top + r;
+        const PalHit& h = g_pal.hits[i];
+        const PalCmd& c = g_pal.cmds[h.cmd];
+        float y = y0 + r * rowH;
+        D2D1_RECT_F row = R(card.left + 6, y, card.right - 6, y + rowH - 2);
+        AddZone(ZPalItem, i, row);
+        if (i != g_pal.sel && Hot(ZPalItem, i)) g_cv.FillRound(row, 8, g_theme.hover);
+        float al = c.on ? 1.0f : 0.45f;
+        float cy = (row.top + row.bottom) / 2;
+        if (c.glyph) g_cv.Glyph(c.glyph, g_fIcon, R(row.left + 8, row.top, row.left + 36, row.bottom), Alpha(i == g_pal.sel ? g_theme.accent : g_theme.subtext, al));
+        float kw = DrawKeys(c.keys, row.right - 12, cy, al);
+        TextHighlighted(c.name, g_fUi, R(row.left + 44, row.top + 10, row.right - 20 - kw, row.bottom), Alpha(g_theme.text, al), g_theme.accent, h.hl);
+    }
+    if (n > kPalRows) {
+        // a slim scroll mark on the right
+        float listH = kPalRows * rowH, th = std::max(20.0f, listH * kPalRows / n);
+        float ty = y0 + (listH - th) * g_pal.top / std::max(1, n - kPalRows);
+        g_cv.FillRound(R(card.right - 5, ty, card.right - 2, ty + th), 1.5f, Alpha(g_theme.text, 0.2f));
+    }
+    std::wstring foot = L"\x2191\x2193 choose   \x00B7   Enter run   \x00B7   Esc close";
+    g_cv.Text(foot, g_fSmall, R(card.left + 20, card.bottom - footH, card.right - 16, card.bottom - 6), Alpha(g_theme.subtext, 0.75f));
+    g_cv.Text(std::to_wstring(n) + (n == 1 ? L" action" : L" actions"), g_fSmallRight, R(card.left + 20, card.bottom - footH, card.right - 18, card.bottom - 6),
+              Alpha(g_theme.subtext, 0.6f));
+    PopFade();
+    g_rt->SetTransform(old);
+}
+
+// ============================================================ first-run tour
+// A short walk around Strata the first time it opens: a spotlight glides from part to part with a card next to
+// it (from the animation hub: First-run tour). Skippable; Help > Take the tour (or the command palette) shows it again.
+
+struct TourStep { const wchar_t* title; const wchar_t* body; };
+static const TourStep kTour[] = {
+    {L"Welcome to Strata",
+     L"A fast, keyboard-first way around your files. Here's a 30-second look at the parts worth knowing. "
+     L"Use the arrow keys or the buttons, and Esc to skip."},
+    {L"Split screen",
+     L"Ctrl+\\ splits the window into two folders, and Ctrl+Shift+\\ splits again, up to four. Drag a tab onto the edge of a pane to "
+     L"open it there. Tab moves between panes, F5 copies to the other pane and F6 moves. Each pane's \x00D7 closes it."},
+    {L"Search",
+     L"Ctrl+K searches this folder and everything in it as you type. In This PC it looks through every drive. "
+     L"Ctrl+G jumps straight to any folder you've opened before."},
+    {L"Pins and tags",
+     L"Pin folders you use a lot to the sidebar. Right-click any file or folder and choose Tag to give it a color; "
+     L"click a tag in the sidebar to see everything with it, wherever it lives."},
+    {L"Every action, one box",
+     L"Ctrl+Shift+P opens the command palette: type what you want to do and press Enter. It shows each action's shortcut too. "
+     L"Space previews a file, F2 renames, and Ctrl+Z undoes. You can see this tour again from the \x22EF menu > Help."},
+};
+constexpr int kTourSteps = (int)(sizeof(kTour) / sizeof(kTour[0]));
+
+static D2D1_RECT_F Inflate(const D2D1_RECT_F& r, float d) { return R(r.left - d, r.top - d, r.right + d, r.bottom + d); }
+static D2D1_RECT_F TourTarget(int step) {
+    D2D1_RECT_F panes = PanesArea();
+    switch (step) {
+        case 1: return Inflate(R(panes.left, panes.top, panes.right, panes.bottom), -4);
+        case 2: if (g_rcSearchBox.right > g_rcSearchBox.left) return Inflate(g_rcSearchBox, 5); return R(g_W - 340, kTitleH, g_W - 12, kTitleH + kToolH);
+        case 3: if (g_rcSidebar.right > g_rcSidebar.left + 40) return Inflate(g_rcSidebar, -3); return Inflate(panes, -4);
+        case 4: if (g_config.showStatusBar) return R(6, g_H - kStatusH - 2, g_W - 6, g_H - 2); break;
+        default: break;
+    }
+    float cx = g_W / 2, cy = g_H * 0.42f;
+    return R(cx - 1, cy - 1, cx + 1, cy + 1);   // the welcome: no spotlight, just the card
+}
+static void TourGo(int step) {
+    if (step < 0) step = 0;
+    if (step >= kTourSteps) { g_tour.open = false; SetStatus(L"That's the tour. Ctrl+Shift+P finds any action"); Redraw(); return; }
+    g_tour.step = step;
+    g_tour.stepAt = GetTickCount();
+    D2D1_RECT_F t = TourTarget(step);
+    float v[4] = {t.left, t.top, t.right, t.bottom};
+    for (int k = 0; k < 4; ++k) { g_tour.hole[k].spring = false; g_tour.hole[k].Target(v[k], 420); }
+    Redraw();
+}
+static void TourClose() {
+    if (!g_tour.open) return;
+    g_tour.open = false;
+    Redraw();
+}
+void MainStartTour() {
+    if (!g_hwnd || g_tabs.empty()) return;
+    if (IsIconic(g_hwnd) || !IsWindowVisible(g_hwnd)) ShowWindow(g_hwnd, SW_RESTORE);
+    SetForegroundWindow(g_hwnd);
+    if (g_pal.open) PaletteClose();
+    if (g_jump.open) JumpClose();
+    if (g_ql.open) QuickLookShow(false);
+    if (!g_fTourBody) {
+        float k = g_config.fontSize / 13.0f * TextScale();
+        const wchar_t* ui = g_config.fontFamily.empty() ? UiFont() : g_config.fontFamily.c_str();
+        g_fTourBody = Format(ui, 13 * k, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
+        g_fTourTitle = Format(DisplayFont(), 17, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+    }
+    g_tour.open = true;
+    g_tour.openedAt = GetTickCount();
+    for (auto& h : g_tour.hole) h.init = false;
+    TourGo(0);
+    if (!g_config.tourDone) { g_config.tourDone = true; ConfigSave(); }
+}
+static bool TourKey(UINT vk) {
+    switch (vk) {
+        case VK_ESCAPE: TourClose(); return true;
+        case VK_RIGHT: case VK_RETURN: case VK_SPACE: case VK_NEXT: TourGo(g_tour.step + 1); return true;
+        case VK_LEFT: case VK_PRIOR: case VK_BACK: if (g_tour.step > 0) TourGo(g_tour.step - 1); return true;
+        default: return true;   // other keys wait until the tour is closed
+    }
+}
+static void PaintTour() {
+    float a = Since(g_tour.openedAt, 200);
+    D2D1_RECT_F all = R(0, 0, g_W, g_H);
+    // follow the window if it's resized
+    D2D1_RECT_F want = TourTarget(g_tour.step);
+    if (std::fabs(g_tour.hole[0].to - want.left) > 0.5f || std::fabs(g_tour.hole[3].to - want.bottom) > 0.5f) {
+        float v[4] = {want.left, want.top, want.right, want.bottom};
+        bool moving = g_tour.hole[0].Moving();
+        for (int k = 0; k < 4; ++k) { if (moving) g_tour.hole[k].Target(v[k], 200); else g_tour.hole[k].Jump(v[k]); }
+    }
+    D2D1_RECT_F hole = R(g_tour.hole[0].Value(), g_tour.hole[1].Value(), g_tour.hole[2].Value(), g_tour.hole[3].Value());
+    bool spot = hole.right - hole.left > 6;
+    float rad = std::min(12.0f, (hole.right - hole.left) / 2);
+    // dim everything but the spotlight
+    ID2D1RectangleGeometry* full = nullptr;
+    ID2D1RoundedRectangleGeometry* hg = nullptr;
+    ID2D1PathGeometry* dim = nullptr;
+    d2d->CreateRectangleGeometry(all, &full);
+    d2d->CreateRoundedRectangleGeometry(D2D1::RoundedRect(hole, rad, rad), &hg);
+    if (full && hg && SUCCEEDED(d2d->CreatePathGeometry(&dim))) {
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(dim->Open(&sink))) {
+            full->CombineWithGeometry(hg, D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink);
+            sink->Close();
+            sink->Release();
+        }
+        g_cv.br->SetColor(Rgb(0x000000, 0.58f * a));
+        g_rt->FillGeometry(dim, g_cv.br);
+    } else {
+        g_cv.Fill(all, Rgb(0x000000, 0.58f * a));
+    }
+    SafeRelease(dim);
+    SafeRelease(hg);
+    SafeRelease(full);
+    if (spot) {
+        g_cv.br->SetColor(Alpha(Rgb(0xFFFFFF), 0.85f * a));
+        g_rt->DrawRoundedRectangle(D2D1::RoundedRect(hole, rad, rad), g_cv.br, 2.0f);
+    }
+    AddZone(ZOverlay, 2, all);
+    // the card: next to the spotlight where there's room, else in the middle
+    const TourStep& st = kTour[g_tour.step];
+    float cw = std::min(400.0f, g_W - 40);
+    float bodyH = g_fTourBody ? MeasureHeight(st.body, g_fTourBody, cw - 44) : 60;
+    float ch = 44 + 30 + bodyH + 20 + 40 + 18;
+    D2D1_RECT_F target = want;
+    float cx, cy;
+    bool tiny = target.right - target.left < 10;
+    if (tiny) { cx = (g_W - cw) / 2; cy = (g_H - ch) / 2; }
+    else if (target.bottom + 14 + ch < g_H - 8 && target.bottom - target.top < g_H * 0.5f) { cx = std::clamp(target.left, 16.0f, g_W - cw - 16); cy = target.bottom + 14; }
+    else if (target.right + 14 + cw < g_W - 8) { cx = target.right + 14; cy = std::clamp(target.top + 10, 16.0f, g_H - ch - 16); }
+    else if (target.top - 14 - ch > 8 && target.bottom - target.top < g_H * 0.5f) { cx = std::clamp(target.left, 16.0f, g_W - cw - 16); cy = target.top - 14 - ch; }
+    else { cx = (g_W - cw) / 2; cy = std::clamp(target.top + (target.bottom - target.top - ch) / 2, 16.0f, g_H - ch - 16); }
+    float in = Since(g_tour.stepAt, 260);
+    cy += (1 - in) * 10;
+    D2D1_RECT_F card = R(cx, cy, cx + cw, cy + ch);
+    PushFade(all, a * (0.3f + 0.7f * in));
+    CardShadow(card, 14, 1);
+    g_cv.FillRound(card, 14, CardColor());
+    g_cv.StrokeRound(card, 14, g_theme.divider, 1);
+    AddZone(ZNone, -1, card);
+    float x = card.left + 22, y = card.top + 18;
+    g_cv.Text(L"Step " + std::to_wstring(g_tour.step + 1) + L" of " + std::to_wstring(kTourSteps), g_fSmall, R(x, y, card.right - 60, y + 18), g_theme.accent);
+    D2D1_RECT_F skip = R(card.right - 92, card.top + 12, card.right - 12, card.top + 36);
+    AddZone(ZTourSkip, 0, skip);
+    if (Hot(ZTourSkip)) g_cv.FillRound(skip, 6, g_theme.hover);
+    g_cv.Text(L"Skip tour", g_fSmallRight, R(skip.left, skip.top, skip.right - 8, skip.bottom), g_theme.subtext);
+    y += 24;
+    g_cv.Text(st.title, g_fTourTitle ? g_fTourTitle : g_fUiSemi, R(x, y, card.right - 22, y + 28), g_theme.text);
+    y += 32;
+    if (g_fTourBody) g_cv.Text(st.body, g_fTourBody, R(x, y, card.right - 22, y + bodyH + 4), g_theme.subtext);
+    y += bodyH + 20;
+    // step dots
+    for (int i = 0; i < kTourSteps; ++i) {
+        float dx = x + i * 14 + 4, dy = card.bottom - 36;
+        if (i == g_tour.step) g_cv.FillRound(R(dx - 4, dy - 3, dx + 8, dy + 3), 3, g_theme.accent);
+        else g_cv.Circle(dx, dy, 3, Alpha(g_theme.subtext, 0.4f));
+    }
+    bool last = g_tour.step == kTourSteps - 1;
+    std::wstring nextLabel = g_tour.step == 0 ? L"Show me" : last ? L"Done" : L"Next";
+    float nw = MeasureWidth(nextLabel, g_fUiSemi) + 36;
+    D2D1_RECT_F next = R(card.right - 22 - nw, card.bottom - 52, card.right - 22, card.bottom - 20);
+    AddZone(ZTourNext, 0, next);
+    g_cv.FillRound(next, 8, Hot(ZTourNext) ? Mix(g_theme.accent, g_theme.text, 0.12f) : g_theme.accent);
+    g_cv.Text(nextLabel, g_fCenter, next, g_theme.onAccent);
+    if (g_tour.step > 0) {
+        float bw = MeasureWidth(L"Back", g_fUi) + 30;
+        D2D1_RECT_F back = R(next.left - 8 - bw, next.top, next.left - 8, next.bottom);
+        AddZone(ZTourBack, 0, back);
+        g_cv.FillRound(back, 8, Hot(ZTourBack) ? g_theme.hover : Alpha(g_theme.text, 0.06f));
+        g_cv.Text(L"Back", g_fCenter, back, g_theme.text);
+    }
+    PopFade();
+}
+
 static int FrameThickness() {
     return GetSystemMetricsForDpi(SM_CXFRAME, g_dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, g_dpi);
 }
@@ -7440,8 +8308,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (ch >= 0x20 && GetKeyState(VK_CONTROL) >= 0) TypeAhead(ch);
                 return 0;
             }
+            if (g_tour.open) return 0;
             if (g_focus == Focus::Jump) {
                 if (g_jump.input.OnChar(ch)) JumpRefresh();
+                return 0;
+            }
+            if (g_focus == Focus::Palette) {
+                if (g_pal.input.OnChar(ch)) PaletteRefresh();
                 return 0;
             }
             TextInput* in = g_focus == Focus::Search ? &T().filter : g_focus == Focus::Path ? &g_pathInput : &g_renameInput;
@@ -7458,9 +8331,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(hwnd, TIMER_CLICKRENAME);
                 Pane& t = T();
                 if (g_clickRenameRow >= 0 && g_clickRenameRow == t.focus && SelectedCount(t) == 1 && g_focus == Focus::List &&
-                    g_drag == Drag::None && !g_ql.open && !g_jump.open && GetForegroundWindow() == hwnd)
+                    g_drag == Drag::None && !g_ql.open && !g_jump.open && !g_pal.open && !g_tour.open && GetForegroundWindow() == hwnd)
                     BeginRename();
                 g_clickRenameRow = -1;
+                return 0;
+            }
+            if (wp == TIMER_TOUR) { KillTimer(hwnd, TIMER_TOUR); if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) MainStartTour(); return 0; }
+            if (wp == TIMER_HOP) {   // (PaintFileHop sets it again while a transfer is still running)
+                KillTimer(hwnd, TIMER_HOP);
+                if (QueueBusy()) Redraw();
                 return 0;
             }
             if (wp == TIMER_ANIM) {
@@ -7495,7 +8374,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 case TIMER_CARET: {
                     if (g_focus == Focus::List) { KillTimer(hwnd, TIMER_CARET); g_caretTimer = false; return 0; }
-                    TextInput* in = g_focus == Focus::Jump ? &g_jump.input : g_focus == Focus::Search ? &T().filter :
+                    TextInput* in = g_focus == Focus::Jump ? &g_jump.input : g_focus == Focus::Palette ? &g_pal.input : g_focus == Focus::Search ? &T().filter :
                                     g_focus == Focus::Path ? &g_pathInput : &g_renameInput;
                     in->caretOn = !in->caretOn;
                     Redraw();
@@ -7784,6 +8663,8 @@ HWND MainCreate(HINSTANCE inst, const std::vector<std::wstring>& openPaths, bool
         ShowWindow(g_hwnd, g_config.maximized && !g_secondary ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
         if (g_secondary) SetForegroundWindow(g_hwnd);
         UpdateWindow(g_hwnd);
+        // the first time Strata ever opens: a short tour (Help > Take the tour shows it again)
+        if (g_configFirstRun && !g_config.tourDone && !g_secondary) SetTimer(g_hwnd, TIMER_TOUR, 700, nullptr);
     }
     if (!CrashGuardMessage().empty()) SetStatus(CrashGuardMessage());
     if (!AutoUpdateFailedVersion().empty())

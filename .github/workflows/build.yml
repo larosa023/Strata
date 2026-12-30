@@ -21,6 +21,10 @@ on:
         description: Give the launch check a broken Strata.exe (to see it block a release)
         type: boolean
         default: false
+      record_preview:
+        description: Also record the README preview clip on Windows (scripts/record-preview.ps1)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -104,6 +108,50 @@ jobs:
         with:
           name: launch-check
           path: launch-check/
+          if-no-files-found: warn
+
+  # By hand only: records the README preview clip on Windows. The clip and a few stills are printed into the
+  # log (base64, lines starting "B64|") as well as saved as the "preview" artifact.
+  preview:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.record_preview
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Strata-win-x64
+          path: dist
+
+      - name: Install ffmpeg
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress | Out-Null }
+
+      - name: Record
+        shell: pwsh
+        run: |
+          $env:Path = "C:\ProgramData\chocolatey\bin;" + $env:Path
+          ./scripts/record-preview.ps1 -Exe dist/Strata.exe -Out preview
+
+      - name: Print the recording into the log
+        if: always()
+        shell: pwsh
+        run: |
+          $env:Path = "C:\ProgramData\chocolatey\bin;" + $env:Path
+          Get-ChildItem preview -Filter *.png | ForEach-Object { ffmpeg -y -loglevel error -i $_.FullName -q:v 3 ($_.FullName -replace '\.png$', '.jpg') }
+          foreach ($f in Get-ChildItem preview -Include *.mp4, *.jpg -Recurse) {
+            $b = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+            for ($i = 0; $i -lt $b.Length; $i += 3000) { Write-Host ("B64|{0}|{1}" -f $f.Name, $b.Substring($i, [Math]::Min(3000, $b.Length - $i))) }
+            Write-Host ("B64END|{0}|{1}" -f $f.Name, $f.Length)
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: preview
+          path: preview/
           if-no-files-found: warn
 
   # Only reached when the launch check passed

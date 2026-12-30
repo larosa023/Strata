@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 
+float UiAnimScale();   // window.cpp: Settings > Layout > Animations (0 when off, or when Windows' animation effects are off)
+
 using namespace gfx;
 
 namespace {
@@ -40,6 +42,11 @@ struct MWin {
     ID2D1HwndRenderTarget* rt = nullptr;
     ID2D1SolidColorBrush* br = nullptr;
     Canvas cv;
+    // motion: rows unfold one after another when the menu opens, and the highlight glides between rows
+    DWORD openedAt = 0;
+    int lastHot = -1;
+    DWORD glideAt = 0;
+    float glideFromY = 0, glideFromH = 0, shownY = 0, shownH = 0;
 };
 
 struct MState {
@@ -61,6 +68,8 @@ struct MState {
 MState* g_ms = nullptr;
 const wchar_t* kMenuClass = L"StrataMenu";
 constexpr UINT_PTR kSubTimer = 1;
+constexpr UINT_PTR kAnimTimer = 2;
+static float MEase(float t) { t = std::clamp(t, 0.0f, 1.0f); float u = 1 - t; return 1 - u * u * u; }
 constexpr float kItemH = 32, kSepH = 9, kPad = 5, kTileH = 54, kTileMinW = 54;
 constexpr ULONG_PTR kTileFlag = 0x10000;
 
@@ -367,16 +376,26 @@ static void PaintMenu(MWin& w) {
     w.rt->BeginDraw();
     w.rt->Clear(MenuBg());
     if (!s.backdrop || !SystemBackdropSupported()) w.cv.StrokeRound(RF(0.5f, 0.5f, w.w - 0.5f, w.h - 0.5f), 8, t.divider, 1);
-    for (int i = 0; i < (int)w.items.size(); ++i) {
+    float sc = UiAnimScale();
+    DWORD now = GetTickCount();
+    bool moving = false;
+    if (w.hot != w.lastHot) {
+        bool plain = w.hot >= 0 && w.lastHot >= 0 && w.hot < (int)w.items.size() && w.lastHot < (int)w.items.size() &&
+                     !w.items[w.hot].tile && !w.items[w.lastHot].tile && w.shownH > 0;
+        if (plain) { w.glideFromY = w.shownY; w.glideFromH = w.shownH; w.glideAt = now; }
+        else w.glideAt = 0;
+        w.lastHot = w.hot;
+    }
+    auto drawItem = [&](int i) {
         const MItem& it = w.items[i];
         if (it.sep) {
             float cy = std::floor(it.y + it.h / 2) + 0.5f;
             w.cv.Fill(RF(10, cy - 0.5f, w.w - 10, cy + 0.5f), t.divider);
-            continue;
+            return;
         }
         if (it.caption) {
             w.cv.Text(it.text, s.fCaption, RF(w.leftCol, it.y, w.w - 12, it.y + it.h), Alpha(t.subtext, 0.85f));
-            continue;
+            return;
         }
         D2D1_RECT_F row = RF(5, it.y + 1, w.w - 5, it.y + it.h - 1);
         bool hot = i == w.hot && !it.disabled;
@@ -393,7 +412,7 @@ static void PaintMenu(MWin& w) {
             D2D1_COLOR_F tink = it.disabled ? Alpha(t.subtext, 0.45f) : t.text;
             w.cv.Glyph(it.glyph, s.fTileIcon, RF(cell.left, cell.top + 4, cell.right, cell.top + 28), it.disabled ? tink : hot ? t.text : Alpha(t.text, 0.8f));
             w.cv.Text(it.text, s.fTile, RF(cell.left + 2, cell.top + 28, cell.right - 2, cell.bottom - 4), it.disabled ? tink : Alpha(t.text, 0.85f));
-            continue;
+            return;
         }
         if (it.ownerDraw) {
             // a shell entry that draws itself: let it, then show the result in the row
@@ -405,12 +424,26 @@ static void PaintMenu(MWin& w) {
                 w.rt->DrawBitmap(b, RF(5, it.y, w.w - 5, it.y + it.h));
                 b->Release();
             }
-            continue;
+            return;
         }
         if (hot || open) {
-            w.cv.FillRound(row, 5, t.dark ? Alpha(Rgb(0xFFFFFF), 0.075f) : Alpha(Rgb(0x000000), 0.055f));
+            D2D1_RECT_F hl = row;
+            if (hot && w.glideAt && sc > 0) {
+                // the highlight glides over from the row it was on
+                float k = (now - w.glideAt) / (110.0f * sc);
+                if (k < 1) {
+                    float e = MEase(k);
+                    float y0 = w.glideFromY + (row.top - w.glideFromY) * e, hh = w.glideFromH + ((row.bottom - row.top) - w.glideFromH) * e;
+                    hl = RF(row.left, y0, row.right, y0 + hh);
+                    moving = true;
+                } else {
+                    w.glideAt = 0;
+                }
+            }
+            if (hot) { w.shownY = hl.top; w.shownH = hl.bottom - hl.top; }
+            w.cv.FillRound(hl, 5, t.dark ? Alpha(Rgb(0xFFFFFF), 0.075f) : Alpha(Rgb(0x000000), 0.055f));
             // a short accent pill on the left, like Windows 11 lists
-            if (hot) w.cv.FillRound(RF(row.left, row.top + 9, row.left + 3, row.bottom - 9), 1.5f, t.accent);
+            if (hot) w.cv.FillRound(RF(hl.left, hl.top + 9, hl.left + 3, hl.bottom - 9), 1.5f, t.accent);
         }
         D2D1_COLOR_F ink = it.disabled ? Alpha(t.subtext, 0.45f) : t.text;
         float cy = (row.top + row.bottom) / 2;
@@ -427,7 +460,33 @@ static void PaintMenu(MWin& w) {
         }
         w.cv.Text(it.text, it.isDefault ? s.fBold : s.fText, RF(w.leftCol, row.top, right, row.bottom), ink);
         if (it.sub) DrawChevron(w.cv, w.w - 18, cy, it.disabled ? ink : Alpha(t.text, 0.7f));
+        };
+    // rows unfold one after another when the menu opens (from the animation hub: Menu unfold)
+    ID2D1Layer* layer = nullptr;
+    D2D1_MATRIX_3X2_F base;
+    w.rt->GetTransform(&base);
+    int row = 0;
+    for (int i = 0; i < (int)w.items.size(); ++i) {
+        float k = 1;
+        if (w.openedAt && sc > 0) {
+            float el = (float)(now - w.openedAt) - std::min(row, 14) * 13.0f * sc;
+            k = el <= 0 ? 0 : std::min(1.0f, el / (160.0f * sc));
+        }
+        if (!w.items[i].sep) ++row;
+        if (k >= 1) { drawItem(i); continue; }
+        moving = true;
+        if (k <= 0) continue;
+        float e = MEase(k);
+        if (!layer) w.rt->CreateLayer(&layer);
+        w.rt->SetTransform(D2D1::Matrix3x2F::Translation(0, -(1 - e) * 7) * base);
+        if (layer) w.rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), e), layer);
+        drawItem(i);
+        if (layer) w.rt->PopLayer();
+        w.rt->SetTransform(base);
     }
+    SafeRelease(layer);
+    if (!moving) w.openedAt = 0;
+    if (moving) SetTimer(w.hwnd, kAnimTimer, 10, nullptr);
     if (w.rt->EndDraw() == D2DERR_RECREATE_TARGET) { FreeBitmaps(w); SafeRelease(w.br); SafeRelease(w.rt); InvalidateRect(w.hwnd, nullptr, FALSE); }
 }
 
@@ -519,6 +578,7 @@ static MWin* CreateMenuWin(HMENU menu, int x, int y, bool alignRight, bool align
         MARGINS m{-1, -1, -1, -1};
         DwmExtendFrameIntoClientArea(w->hwnd, &m);
     }
+    w->openedAt = GetTickCount();
     ShowWindow(w->hwnd, SW_SHOWNOACTIVATE);
     s.stack.push_back(w);
     return w;
@@ -610,6 +670,7 @@ static LRESULT CALLBACK MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER:
+            if (wp == kAnimTimer) { KillTimer(hwnd, kAnimTimer); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
             if (wp == kSubTimer) {
                 KillTimer(hwnd, kSubTimer);
                 int level = Level(hwnd);

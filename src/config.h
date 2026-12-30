@@ -137,6 +137,7 @@ struct Config {
     bool stackVersions = true;            // Plans_rev1 / rev2 / rev3 collapse into one row
     bool soundOnFinish = true;            // soft chime when a long transfer finishes
     bool notifyOnFinish = true;           // toast (and a Windows notification when Strata isn't in front)
+    bool tourDone = false;                // the first-run tour has been shown
 };
 
 extern Config g_config;
@@ -144,6 +145,8 @@ void ConfigLoad();
 void ConfigSave();
 // Set in a window made by dragging a tab out: its saves keep the main window's session and placement.
 extern bool g_configSecondaryWindow;
+// True when this start found no config.json (Strata's very first run here): the first-run tour shows
+extern bool g_configFirstRun;
 std::wstring ConfigPath();
 void ConfigDefaultTags();
 

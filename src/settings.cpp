@@ -2,6 +2,7 @@
 // shared with Foyer's settings so the suite looks the same.
 #include "common.h"
 #include "settings.h"
+#include "window.h"
 #include "dialogs.h"
 #include "config.h"
 #include "gfx.h"
@@ -227,7 +228,8 @@ static void BuildLayout(std::vector<Ctl>& v) {
                        [] { return IndexOf(g_config.fontFamily, {L"", L"Segoe UI", L"Inter", L"Cascadia Code"}); },
                        [](int i) { const wchar_t* o[] = {L"", L"Segoe UI", L"Inter", L"Cascadia Code"}; g_config.fontFamily = o[i]; Changed(); }));
     v.push_back(Header(L"Motion"));
-    v.push_back(Choice(L"Animations", L"Smooth scrolling, hover fades and panel transitions. None is the fastest.", {L"None", L"Fast", L"Smooth"},
+    v.push_back(Choice(L"Animations", L"Panes that open and close smoothly, rows that slide in, menus that unfold, deleted files that dust away and "
+                       L"smooth scrolling. None turns them all off (so does Windows' Animation effects setting).", {L"None", L"Fast", L"Smooth"},
                        [] { return IndexOf(g_config.animation, {L"none", L"fast", L"smooth"}); },
                        [](int i) { const wchar_t* o[] = {L"none", L"fast", L"smooth"}; g_config.animation = o[i]; Changed(); }));
 }
@@ -422,6 +424,9 @@ static void BuildAbout(std::vector<Ctl>& v) {
     v.push_back(Buttons(L"Project", L"Source code, releases and issue tracker on GitHub.",
                         {{L"Open GitHub", [] { ShellOpen(L"https://github.com/larosa023/Strata"); }},
                          {L"Release notes", [] { ShellOpen(L"https://github.com/larosa023/Strata/releases"); }}}));
+    v.push_back(Buttons(L"Help", L"A 30-second walk around split screen, search, tags and the keys worth knowing. "
+                        L"Ctrl+Shift+P in the main window finds any action by name.",
+                        {{L"Take the tour", [] { MainStartTour(); }}}));
     v.push_back(Header(L"Install"));
     if (IsInstalledCopy()) {
         v.push_back(Buttons(L"Installed", L"Strata is installed for your account (Start menu, Apps & features).",
