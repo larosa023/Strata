@@ -749,6 +749,13 @@ static bool MatchesFilter(const std::wstring& nameLower, const std::wstring& fil
     return nameLower.find(filterLower) != std::wstring::npos;
 }
 
+// photo view: dates and groups (the layout itself is further down)
+static std::unordered_map<std::wstring, uint64_t> g_photoDates;   // lowercase path -> when it was taken (0 = the file doesn't say)
+static std::set<std::wstring> g_photoAsked;                       // asked for and not back yet
+static uint64_t g_photoGen = 1;                                   // bumped when dates arrive (layouts redo their groups)
+static bool IsPhotoItem(const Item& it) { return !it.isDir() && (IsImageFile(it.name) || IsVideoFile(it.name)); }
+static int PhotoRank(const Item& it) { return it.isDir() ? 0 : IsPhotoItem(it) ? 1 : 2; }   // folders, photos and videos, other files
+
 static void BuildView(Pane& t) {
     // remember selection by item index -> keep it (items don't change here)
     std::wstring focusName = (t.focus >= 0 && t.focus < (int)t.view.size()) ? t.items[t.view[t.focus]].name : L"";
@@ -925,11 +932,6 @@ static float ListViewH(const Pane& t) { return std::max(0.0f, t.rcList.bottom - 
 static float ListViewH() { return ListViewH(T()); }
 
 // ---- photo view layout
-static std::unordered_map<std::wstring, uint64_t> g_photoDates;   // lowercase path -> when it was taken (0 = the file doesn't say)
-static std::set<std::wstring> g_photoAsked;                       // asked for and not back yet
-static uint64_t g_photoGen = 1;                                   // bumped when dates arrive (layouts redo their groups)
-static bool IsPhotoItem(const Item& it) { return !it.isDir() && (IsImageFile(it.name) || IsVideoFile(it.name)); }
-static int PhotoRank(const Item& it) { return it.isDir() ? 0 : IsPhotoItem(it) ? 1 : 2; }   // folders, photos and videos, other files
 static float PhotoGap() { return 4; }
 static float PhotoTileWant() { return std::clamp(g_config.photoSize, 72.0f, 360.0f); }
 static std::wstring MonthLabel(uint64_t ft) {

@@ -7,8 +7,13 @@
 #     search inside files (Ctrl+Shift+K), the hover preview, the image menu, a new window (Ctrl+N) and
 #     finding a tab across windows (Ctrl+Shift+O). Strata has to stay alive and answering through all
 #     of it; screenshots of each step are saved in $Out.
+#     Then the photo view (Ctrl+Shift+I): the pictures in the fixtures come up as photos, grouped by month.
 #  3. It starts Strata with a start folder picked (Settings > General > Start page) and checks that
 #     Strata opens there, and opens This PC when that folder is gone.
+#  4. Network drives in the sidebar: it shares a folder on this machine and maps it to S:, remembers a
+#     mapped drive T: whose computer doesn't exist, and adds a network location that never answers.
+#     Strata has to open as quickly as without them, show S: online and the other two offline.
+#  (The live index, new files showing up in search right away, is in the self-check in step 1.)
 param([string]$Exe = 'dist/Strata.exe', [string]$Fixtures = 'tests/fixtures', [string]$Out = 'feature-check')
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
@@ -89,6 +94,7 @@ $fix = Join-Path $root 'fixtures'
 Copy-Item -Recurse $Fixtures $fix
 KillStrata
 $fail = $null
+$photoKeys = $false
 
 # ---- 1. self-check
 $report = Join-Path $Out 'self-check.txt'
@@ -165,6 +171,16 @@ try {
     [Win]::Keys(0x11, 0x10, 0x4F); Start-Sleep -Milliseconds 1500             # Ctrl+Shift+O
     [void](WindowShot $win.H 'feature-find-tab.png'); Check 'with tab search open'
     [Win]::Keys(0x1B); Start-Sleep -Milliseconds 500
+
+    # photo view: on, move around it, bigger tiles, then back to the list
+    [void](Front); [Win]::Keys(0x11, 0x10, 0x49); Start-Sleep -Seconds 3      # Ctrl+Shift+I
+    Check 'in photo view'
+    [void](WindowShot $win.H 'feature-photo-view.png')
+    [Win]::Keys(0x27); [Win]::Keys(0x28); [Win]::Keys(0x22); [Win]::Keys(0x26); Start-Sleep -Milliseconds 600   # right, down, page down, up
+    Check 'moving around the photo view'
+    $photoKeys = $true
+    [Win]::Keys(0x11, 0x10, 0x49); Start-Sleep -Milliseconds 800                # Ctrl+Shift+I again: back to the list
+    Check 'after leaving the photo view'
   }
   Check 'at the end'
   Write-Host 'Strata stayed running and answering through the feature check.'
@@ -175,6 +191,12 @@ $log = Join-Path $root 'data\strata.log'
 if (Test-Path $log) {
   Copy-Item $log $Out
   if (-not $fail -and (Select-String -Path $log -Pattern 'CRASH' -Quiet)) { $fail = 'strata.log reports a crash' }
+  if (-not $fail -and $photoKeys) {
+    $pv = Select-String -Path $log -Pattern 'Photo view on: (\d+) items, (\d+) photos' | Select-Object -Last 1
+    Write-Host "Photo view log: $pv"
+    if (-not $pv) { $fail = "the photo view didn't open" }
+    elseif ([int]$pv.Matches[0].Groups[2].Value -lt 2) { $fail = "the photo view didn't count the test photos as photos ($pv)" }
+  }
 }
 KillStrata
 
@@ -214,6 +236,77 @@ if (-not $fail) {
     Write-Host 'Strata opened to the start folder, and to This PC when the folder was missing.'
   } catch { $fail = "$_" }
   KillStrata
+}
+# ---- 4. network drives and locations in the sidebar
+if (-not $fail) {
+  $nas = Join-Path $env:RUNNER_TEMP 'strata-nas'
+  $np = Join-Path $env:RUNNER_TEMP 'strata-network'
+  $netHood = Join-Path $env:APPDATA 'Microsoft\Windows\Network Shortcuts'
+  $lnk = Join-Path $netHood 'Old office NAS.lnk'
+  $shared = $false
+  try {
+    New-Item -ItemType Directory -Force -Path $nas | Out-Null
+    Copy-Item (Join-Path $fix 'graphic.png') $nas
+    try {
+      New-SmbShare -Name 'strata-nas' -Path $nas -FullAccess 'Everyone' -ErrorAction Stop | Out-Null
+      & net use S: '\\localhost\strata-nas' /persistent:no | Out-Host
+      $shared = (Test-Path 'S:\graphic.png')
+    } catch { Write-Host "::warning::Couldn't share a folder on this runner ($_); only the offline places are checked." }
+    # a remembered mapped drive whose computer doesn't exist (Explorer shows these with a red X)
+    New-Item -Path 'HKCU:\Network\T' -Force | Out-Null
+    Set-ItemProperty -Path 'HKCU:\Network\T' -Name RemotePath -Value '\\strata-no-such-nas\media'
+    Set-ItemProperty -Path 'HKCU:\Network\T' -Name UserName -Value ''
+    Set-ItemProperty -Path 'HKCU:\Network\T' -Name ProviderName -Value 'Microsoft Windows Network'
+    Set-ItemProperty -Path 'HKCU:\Network\T' -Name ProviderType -Value 0x20000 -Type DWord
+    Set-ItemProperty -Path 'HKCU:\Network\T' -Name ConnectionType -Value 1 -Type DWord
+    # a network location that never answers (nothing is at that address)
+    New-Item -ItemType Directory -Force -Path $netHood | Out-Null
+    $sh = New-Object -ComObject WScript.Shell
+    $sc = $sh.CreateShortcut($lnk); $sc.TargetPath = '\\10.255.255.1\projects'; $sc.Save()
+
+    Remove-Item -Recurse -Force $np -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path (Join-Path $np 'data') | Out-Null
+    Copy-Item $Exe (Join-Path $np 'Strata.exe')
+    New-Item -ItemType File -Path (Join-Path $np 'portable') | Out-Null
+    $cfg = @{ tourDone = $true; autoCheck = $false; autoInstall = $false; restoreSession = $false } | ConvertTo-Json
+    Set-Content -Path (Join-Path $np 'data\config.json') -Value $cfg -Encoding utf8
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $nproc = Start-Process -FilePath (Join-Path $np 'Strata.exe') -WorkingDirectory $np -PassThru
+    $w = $null
+    while (-not $w -and $sw.Elapsed.TotalSeconds -lt 45) {
+      Start-Sleep -Milliseconds 100
+      $nproc.Refresh(); if ($nproc.HasExited) { throw "Strata exited with network places set up (exit code $($nproc.ExitCode))" }
+      $w = [Win]::Visible([uint32]$nproc.Id) | Where-Object { $_.Cls -eq 'StrataMain' -and $_.Wd -ge 400 } | Select-Object -First 1
+    }
+    if (-not $w) { throw 'no Strata window appeared with network places set up' }
+    while (-not [Win]::Answers($w.H, 50) -and $sw.Elapsed.TotalSeconds -lt 45) { }
+    $ready = $sw.Elapsed.TotalMilliseconds
+    Write-Host ("With network places: window answering after {0:N0} ms" -f $ready)
+    if ($ready -gt 10000) { throw ("Strata took {0:N0} ms to open with an offline network place" -f $ready) }
+    Start-Sleep -Seconds 8
+    $nproc.Refresh(); if ($nproc.HasExited) { throw "Strata closed (crashed) while checking the network places (exit code $($nproc.ExitCode))" }
+    if (-not [Win]::Answers($w.H, 8000)) { throw 'Strata stopped responding while checking the network places' }
+    [void](WindowShot $w.H 'feature-network.png')
+    KillStrata
+    $nlog = Join-Path $np 'data\strata.log'
+    Copy-Item $nlog (Join-Path $Out 'strata-network.log') -ErrorAction SilentlyContinue
+    $places = @(Select-String -Path $nlog -Pattern 'Network place: ' | ForEach-Object { $_.Line })
+    $places | ForEach-Object { Write-Host $_ }
+    $last = @{}
+    foreach ($l in $places) { if ($l -match 'Network place: (.*) \((.*)\) (online|offline|not connected)$') { $last[$Matches[2]] = $Matches[3] } }
+    if ($last['\\strata-no-such-nas\media'] -ne 'not connected') { throw "the remembered drive T: wasn't listed as not connected" }
+    if ($last['\\10.255.255.1\projects'] -ne 'offline') { throw "the network location that never answers wasn't listed as offline" }
+    if ($shared -and $last['\\localhost\strata-nas'] -ne 'online') { throw "the shared folder on S: wasn't listed as online" }
+    if (Select-String -Path $nlog -Pattern 'CRASH' -Quiet) { throw 'strata.log reports a crash with network places set up' }
+    Write-Host 'Network places: listed, the online one online, the offline ones offline, and Strata opened without waiting for them.'
+  } catch { $fail = "$_" }
+  finally {
+    KillStrata
+    & net use S: /delete /y 2>$null | Out-Null
+    Remove-SmbShare -Name 'strata-nas' -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path 'HKCU:\Network\T' -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $lnk -Force -ErrorAction SilentlyContinue
+  }
 }
 if ($fail) { Write-Host "::error::Feature check failed: $fail"; exit 1 }
 Write-Host 'Feature check passed.'
