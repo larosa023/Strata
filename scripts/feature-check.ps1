@@ -92,7 +92,9 @@ $fail = $null
 $report = Join-Path $Out 'self-check.txt'
 Write-Host "Self-check: $exePath --self-check $fix"
 $p = Start-Process -FilePath $exePath -ArgumentList @('--self-check', "`"$fix`"", "`"$((Resolve-Path $Out).Path)\self-check.txt`"") -PassThru
+$sw = [Diagnostics.Stopwatch]::StartNew()
 if (-not $p.WaitForExit(180000)) { $p | Stop-Process -Force; $fail = 'the self-check did not finish within 3 minutes' }
+Write-Host ("Self-check process ran for {0:N1} s; report written {1}" -f $sw.Elapsed.TotalSeconds, (Get-Item $report -ErrorAction SilentlyContinue).LastWriteTime.ToString('HH:mm:ss.fff'))
 if (Test-Path $report) { Get-Content $report | ForEach-Object { Write-Host $_ } } elseif (-not $fail) { $fail = 'the self-check wrote no report' }
 if (-not $fail -and $p.ExitCode -ne 0) { $fail = "the self-check found problems (exit code $($p.ExitCode))" }
 
@@ -117,7 +119,7 @@ try {
     if (-not [Win]::Answers($win.H, 8000)) { throw "Strata stopped responding $when" }
   }
   function Front { [Win]::SetForegroundWindow($win.H) | Out-Null; Start-Sleep -Milliseconds 300; return [Win]::GetForegroundWindow() -eq $win.H }
-  function Type($text) { [System.Windows.Forms.SendKeys]::SendWait($text); Start-Sleep -Milliseconds 300 }
+  function SendText($text) { [System.Windows.Forms.SendKeys]::SendWait($text); Start-Sleep -Milliseconds 300 }
   Check 'after starting'
   if (-not (Front)) { Write-Host '::warning::Strata did not get the keyboard on this runner; only the self-check ran.' }
   else {
@@ -126,13 +128,13 @@ try {
 
     # search inside files
     [Win]::Keys(0x11, 0x10, 0x4B); Start-Sleep -Milliseconds 500             # Ctrl+Shift+K
-    Type 'drywall allowance'
+    SendText 'drywall allowance'
     Start-Sleep -Seconds 5; Check 'while searching inside files'
     [void](WindowShot $win.H 'feature-content-search.png')
-    [Win]::Keys(0x11, 0x41); Type '{BACKSPACE}'                             # clear the box
-    Type 'content:"budget"'; Start-Sleep -Seconds 5; Check 'after a second search inside files'
+    [Win]::Keys(0x11, 0x41); SendText '{BACKSPACE}'                             # clear the box
+    SendText 'content:"budget"'; Start-Sleep -Seconds 5; Check 'after a second search inside files'
     [void](WindowShot $win.H 'feature-content-search-2.png')
-    [Win]::Keys(0x11, 0x41); Type '{BACKSPACE}'; [Win]::Keys(0x1B); Start-Sleep -Milliseconds 800
+    [Win]::Keys(0x11, 0x41); SendText '{BACKSPACE}'; [Win]::Keys(0x1B); Start-Sleep -Milliseconds 800
 
     # hover preview: rest the mouse on a row of the list
     $r = New-Object Win+RECT; [void][Win]::GetWindowRect($win.H, [ref]$r)
@@ -145,7 +147,7 @@ try {
 
     # the image menu: select the photo by typing its name, then the context menu key
     [void](Front); [Win]::Keys(0x1B)
-    Type 'photo'; Start-Sleep -Milliseconds 400; [Win]::Keys(0x1B); Start-Sleep -Milliseconds 300
+    SendText 'photo'; Start-Sleep -Milliseconds 400; [Win]::Keys(0x1B); Start-Sleep -Milliseconds 300
     [Win]::Keys(0x10, 0x79); Start-Sleep -Milliseconds 1200                  # Shift+F10
     Shot 'feature-image-menu.png'; Check 'with the right-click menu open'
     [Win]::Keys(0x1B); [Win]::Keys(0x1B); Start-Sleep -Milliseconds 500

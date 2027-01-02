@@ -7,16 +7,19 @@ Part of the larosa023 suite of lightweight Windows apps (Foyer, Faderly, Ember, 
 
 *Recorded from Strata 0.6.0 on a Windows machine with sample folders ([video version](docs/preview.mp4)).*
 
-**Status: v0.6.1.** Strata has:
+**Status: v0.7.0.** Strata has:
 - **split screen** with up to four folders in one window (drag a tab onto a pane to split), F5/F6, a transfer queue with undo, and batch rename
-- whole-PC search with filters and saved searches
+- whole-PC search with filters and saved searches, and **search inside files** (PDFs, Word, Excel, PowerPoint) that says which page matched
+- **find a tab** across every Strata window, new windows from any folder, and a **hover preview**
+- an **eject button** for USB drives and **drive health** warnings (temperature and wear in the tooltip)
+- **image tools**: shrink photos for email, resize, convert HEIC to JPG
 - folder sizes and a **Space treemap**, color tags, and **version stacking** for `rev1/rev2/rev3` files
 - **What changed since my last visit**, a **quick look carousel**, **Jump to folder**, a **focus filter**, and **locked and colored tabs**
 - **folder compare** between two panes that copies the differences across, **make zip / extract all**, a **duplicate finder**, and **open terminal here** plus your own right-click actions
 - a preview panel with Git status, and archive browsing
 - a **command palette** (Ctrl+Shift+P) that runs any action by name, and a short **first-run tour**
 - themed dialogs, smooth animations (panes that spring open, rows that slide in, menus that unfold, files that dust away), and transfer-finished chimes and notifications
-- a **launch check**: every release is opened on a real Windows machine first and held back if it doesn't start
+- a **launch check**: every release is opened on a real Windows machine first and held back if it doesn't start or its features don't work
 - a built-in updater, installer or portable mode, and an optional default file manager mode
 
 ---
@@ -51,6 +54,8 @@ Command line: `Strata.exe "D:\Projects"` opens a folder in a new tab · `--tray`
 | **Panes** | **Tab** / Shift+Tab move between panes · **F5** copy / **F6** move the selection to the next pane · Ctrl+\\ split / single · Ctrl+Shift+G grid · **Ctrl+Shift+S Space view** · Ctrl+P preview panel · Ctrl+B sidebar |
 | **Split screen** | Up to four folders in one window: side by side, stacked, three across, one big with two stacked, or 2 × 2 (View ▾ → **Split screen**). **Drag a tab onto a pane's edge** to split it there, or onto its middle to open it in that pane. Each pane has a header with its folder and an **×** to close it (middle-click works too), and the tab lists every folder in the split. **Ctrl+Shift+\\** splits the pane you're in, **Ctrl+Shift+W** closes it, drag a divider to resize (double-click to even it out). Layout and folders are remembered |
 | **Command palette** | **Ctrl+Shift+P** opens one box for every action: type part of what you want ("split", "zip", "hidden", "theme") and press Enter. Each row shows the action's shortcut, so it doubles as a list of keys. It's also in the ⋯ menu |
+| **Find a tab** | **Ctrl+Shift+O** lists the tabs of every Strata window you have open. Type part of a folder name or path and press Enter to go there, even in another window |
+| **Windows** | **Ctrl+N** opens a new window on the current folder. Right-click a folder, pin or drive → **Open in new window**; right-click a tab → **Move to new window** |
 | **Jump** | **Ctrl+G** opens a fuzzy search over the folders you use, most frequent and recent first. Type "smi bid" for `D:\Bids\2026\Smith Library`. Enter goes there, Ctrl+Enter opens a new tab, Shift+Enter uses the other pane |
 | **Quick look** | **Space** opens a big preview; **← →** flip through the folder; Enter opens the file; Space or Esc closes |
 | **Focus** | **Ctrl+Shift+F** shows only PDFs, drawings, Office files, images, recent changes, a tag, or the same type as the selection. The filter stays while you browse; Esc or the chip's ✕ shows everything again |
@@ -59,6 +64,8 @@ Command line: `Strata.exe "D:\Projects"` opens a folder in a new tab · `--tray`
 | **Tabs** | Ctrl+T new · Ctrl+W close · Ctrl+Shift+T reopen closed · Ctrl+Tab / Ctrl+1…9 · drag to reorder · **drag a tab out of the window to open it in its own window** (or onto another Strata window to move it there), or onto a pane to split · right-click → **Lock tab to this folder** or **Tab color** |
 | **Navigate** | Enter or double-click opens (zips open like folders) · Backspace or Alt+↑ goes up · Alt+← / Alt+→ · Ctrl+L types a path · type a name to jump to it |
 | **Search** | Ctrl+K. In a folder, typing filters and **Enter** searches subfolders. On This PC it searches every drive: through [Everything](https://www.voidtools.com/) if it's running, otherwise through Strata's own index. Right-click → **Save search** for a smart folder |
+| **Search inside files** | **Ctrl+Shift+K** (or right-click a folder → Analyze → **Search inside files here**) finds words *inside* PDFs, Word, Excel, PowerPoint, OpenDocument and text files in this folder and its subfolders. The Location column says where: *Page 3*, *Slides 2, 5*, *Budget, row 14*, *Line 80*, with the text around the match. Type `content:"retaining wall"` in the search box to do the same, and mix it with other filters (`content:rebar type:pdf modified:30d`). Password-protected and scanned PDFs have no text to read |
+| **Hover preview** | Rest the mouse on a file for a moment to see a picture of it with its size, type and date. Turn it off in Settings → Layout |
 | **Files** | F2 rename (with several selected: **batch rename** with live preview) · Del → Recycle Bin · Shift+Del delete · Ctrl+C/X/V · **Ctrl+Z undo** · Ctrl+Shift+N new folder · Ctrl+Shift+C copy path · Alt+Enter properties · drag and drop anywhere |
 | **Compare** | With the window split, **Ctrl+Shift+D** compares the first two panes and marks every item as *only here*, *newer*, *older* or *different* (same-date files are quietly greyed). Tools ▾ → **Copy new and newer to the other side** brings the other folder up to date, through the transfer queue; the older copies it replaces go to the Recycle Bin, so **Ctrl+Z** undoes all of it. Turn on **Compare contents too** to check same-size files byte by byte, and **Show only differences** to hide the rest |
 | **Zips** | **Ctrl+Shift+A** puts the selection in a new zip. **Ctrl+Shift+X** (or right-click → Extract all) unpacks .zip, .7z, .rar, .tar, .gz and more into a folder named after the archive, or into the other pane. Both run in the transfer queue and can be undone |
@@ -66,6 +73,8 @@ Command line: `Strata.exe "D:\Projects"` opens a folder in a new tab · `--tray`
 | **Terminal & actions** | **Ctrl+`** opens Windows Terminal, PowerShell or Command Prompt in the current folder (Ctrl+Shift+` as administrator). Add your own actions in Settings → Tools, such as *Open in VS Code*; they show on right-click menus and Tools ▾, and **Ctrl+Alt+1…9** run them |
 | **Transfers** | Ctrl+J opens the queue (pause, resume, skip, cancel, speed and ETA). Long transfers end with a soft chime and an "Open folder" card |
 | **Tags** | Right-click → Tag. Click a tag in the sidebar to see everything with it |
+| **Images** | Select photos, right-click → **Images**: **Shrink for email** (1280 px JPG), resize to 1920 or 2560 px, half size, a custom size, **Convert to JPG** (HEIC, PNG, WebP…) or to PNG. Photos are turned upright, the new copies go in a subfolder, and the originals aren't touched. HEIC needs the free *HEIF Image Extensions* from the Microsoft Store |
+| **Drives** | USB drives have an **eject button** in the sidebar. If something is still using the drive, Strata says so (and names the program when Windows does). A yellow or red dot on a drive means it reports a problem; hover it for the model, temperature and how worn it is, or right-click → **Drive health** |
 | **Command bar** | New ▾ · Cut · Copy · Paste · Rename · Delete · Sort ▾ · View ▾ · Filter ▾ · Changed ▾ · Tools ▾ · Undo · Select all · Properties, under the toolbar like File Explorer (hide it from View ▾) |
 | **Sidebar** | Drag pins, drives, tags, saved searches or whole section headers to rearrange them. Click a header to collapse it |
 | **Help** | The first time Strata opens, a five-step tour walks through split screen, search, pins and tags, and the main keys. ⋯ → **Help → Take the tour** (or Settings → About) shows it again |
@@ -83,6 +92,7 @@ report modified:2026-03
 `type:` and `ext:` take extensions (`type:jpg,png`).
 `size:` works with `<`/`>` and kb, mb or gb. `modified:` takes `today`, `7d`, `2026` or `2026-03`.
 `tag:` takes a tag name. `folder:` and `file:` limit results to folders or files.
+`content:` (or `inside:`) looks for words inside documents: `content:"change order" type:pdf`.
 
 Strata remembers your tabs and window between runs, and each folder's view, sort and columns.
 
@@ -142,6 +152,11 @@ src/
   dragdrop.cpp/.h   OLE drag and drop
   preview.cpp/.h    preview panel: images, text, preview handlers, thumbnails, Git status
   search.cpp/.h     search: Everything IPC, Strata's index, or a background scan
+  contentsearch.cpp search inside files: walks the folders, reads documents in parallel, caches the text
+  doctext.cpp/.h    text out of PDFs (own parser and inflate), docx/xlsx/pptx, OpenDocument and text files
+  imagetools.*      batch resize and convert images (WIC, EXIF orientation)
+  storage.cpp/.h    safely removing drives, drive health (NVMe health log, Windows' own verdict)
+  selfcheck.cpp     Strata.exe --self-check: the release workflow's test run on tests/fixtures
   query.cpp/.h      search filter syntax
   index.cpp/.h      Strata's own whole-PC file index
   settings.cpp/.h   settings window
@@ -152,6 +167,8 @@ src/
   gfx.cpp/.h        Direct2D/DirectWrite helpers + themes (shared with Foyer)
   config.cpp/.h     settings, pins, tags, saved searches, folder views, backup, theme files
   json.h, log.cpp   shared with Foyer
+tests/              document reader test (runs on any OS) and the test files it reads
+scripts/            Windows launch check, feature check, speed check, README clip
 res/                icon, manifest, version resource
 .github/workflows   build + automatic GitHub Release when STRATA_VERSION changes
 ```
@@ -168,6 +185,7 @@ res/                icon, manifest, version resource
 - [x] **0.4** — folder compare with copy differences, make zip and extract all, duplicate finder, open terminal here and custom actions
 - [x] **0.5** — split screen with up to four panes, a shorter themed right-click menu, pane headers
 - [x] **0.6** — command palette, first-run tour, animations from the animation hub, a Windows launch check before every release
+- [x] **0.7** — search inside files with page numbers, find a tab across windows, new windows, hover preview, eject and drive health, image tools
 - [ ] Next: screen-reader (UI Automation) support, a network locations section in the sidebar
 
 ## Build

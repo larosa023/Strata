@@ -45,6 +45,7 @@ static bool ImageSize(const std::wstring& p, UINT& w, UINT& h, GUID& fmt) {
 }
 
 int RunSelfCheck(const std::wstring& dir, const std::wstring& reportPath) {
+    DWORD started = GetTickCount();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     std::ostringstream rep;
     int fails = 0, checks = 0;
@@ -98,15 +99,17 @@ int RunSelfCheck(const std::wstring& dir, const std::wstring& reportPath) {
         else if (c.preset == 4) job.format = 1;
         else if (c.preset == 5) job.format = 2;
         std::wstring out, err;
+        DWORD ti = GetTickCount();
         bool ok = ImageConvertFile(job, dir + L"\\" + c.file, out, err);
+        ti = GetTickCount() - ti;
         UINT w = 0, h = 0;
         GUID fmt{};
         bool sized = ok && ImageSize(out, w, h, fmt);
         bool isJpg = IsEqualGUID(fmt, GUID_ContainerFormatJpeg);
         bool pass = sized && w == c.wantW && h == c.wantH && isJpg == c.wantJpg;
         char buf[256];
-        snprintf(buf, sizeof buf, "image %s preset %d -> %ux%u %s (expected %ux%u %s)%s%s", ToUtf8(c.file).c_str(), c.preset, w, h,
-                 sized ? (isJpg ? "JPG" : "PNG") : "-", c.wantW, c.wantH, c.wantJpg ? "JPG" : "PNG", err.empty() ? "" : "  ", ToUtf8(err).c_str());
+        snprintf(buf, sizeof buf, "image %s preset %d -> %ux%u %s (expected %ux%u %s)  [%lu ms]%s%s", ToUtf8(c.file).c_str(), c.preset, w, h,
+                 sized ? (isJpg ? "JPG" : "PNG") : "-", c.wantW, c.wantH, c.wantJpg ? "JPG" : "PNG", (unsigned long)ti, err.empty() ? "" : "  ", ToUtf8(err).c_str());
         line(pass, buf);
         if (!out.empty()) DeleteFileW(out.c_str());
     }
@@ -125,6 +128,7 @@ int RunSelfCheck(const std::wstring& dir, const std::wstring& reportPath) {
         rep << "      " << ToUtf8(x.root) << "  model=" << ToUtf8(x.model) << "  bus=" << ToUtf8(x.bus) << "  ejectable=" << x.ejectable
             << "  health=" << x.health << " " << ToUtf8(x.healthWhy) << "  temp=" << x.tempC << "  worn=" << x.wornPct << "  hours=" << x.powerOnHours << "\n";
 
+    rep << "      self-check took " << (GetTickCount() - started) << " ms\n";
     rep << (fails ? "RESULT FAIL " : "RESULT PASS ") << (checks - fails) << "/" << checks << "\n";
     std::ofstream o(reportPath.c_str(), std::ios::binary);
     o << rep.str();

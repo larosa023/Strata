@@ -1,11 +1,10 @@
-## Strata 0.6.1
+## Strata 0.7.0
 
-A speed and memory update. Nothing looks or works differently; animations and their setting are unchanged.
-
-- **Smoother scrolling and animation:** text that stays the same from one frame to the next (file names, dates, sizes, labels) is no longer laid out again on every frame, and dates are no longer reformatted on every frame. Scrolling through a big folder used about 40% less CPU in testing.
-- **Big folders settle faster:** while folder sizes are being worked out, Strata now re-sorts only the panes that are sorted by size and are on screen, instead of every pane in every tab each time a size arrives. Opening a folder with 20,000 files and 400 subfolders used about 60% less CPU over its first 12 seconds.
-- **Whole-PC index uses far less memory:** the index no longer keeps a second, lowercase copy of every file name, and gives back the spare room left over from building it. With 1.5 million files indexed, Strata used 39% less memory (275 MB down to 169 MB).
-- Fewer checks with Windows while drawing (each drive's type is remembered for a few seconds), and the drive list isn't refreshed every minute while Strata is minimized or in the tray.
-- Text kept between frames is handed back a few seconds after Strata stops drawing, so memory at rest stays where it was.
-
-Measured on a GitHub Windows machine next to 0.6.0 (start-up was about the same at under a tenth of a second, and idle CPU stayed at zero). Running the Build workflow by hand with **perf** ticked repeats the comparison.
+- **Search inside files:** press **Ctrl+Shift+K** (or right-click a folder → Analyze → **Search inside files here**) and type a few words. Strata reads the PDFs, Word, Excel, PowerPoint, OpenDocument and text files in the folder and its subfolders, and the Location column says where each match is, with the text around it: *Page 3*, *Pages 2, 7, 12*, *Slide 4*, *Budget, row 14*, *Line 80*. It works in the search box too: `content:"retaining wall" type:pdf`. Files already read are remembered until they change, so searching again is quick. Password-protected PDFs and scanned pages (pictures of text) can't be read.
+- **Find a tab:** **Ctrl+Shift+O** lists the tabs of every Strata window. Type part of a folder name and press Enter to go there, even when it's in another window.
+- **New windows:** right-click a folder, pin or drive → **Open in new window**, right-click a tab → **Move to new window**, or press **Ctrl+N**.
+- **Hover preview:** rest the mouse on a file for a moment and a small card shows a picture of it, its size, type and date. Turn it off in Settings → Layout → Hover previews.
+- **Eject USB drives** from the sidebar with the new eject button (or right-click → Eject). Strata lets go of the drive first, and if something else is still using it, says so and names the program when Windows does.
+- **Drive health:** a yellow or red dot on a drive means it reports a problem, and Strata tells you once when that starts. Hover a drive for its model, temperature and how much of its life is used, or right-click → **Drive health**.
+- **Image tools:** select photos, right-click → **Images** → **Shrink for email**, resize to 1920 or 2560 px, half size, a custom size, **Convert to JPG** (HEIC, PNG, WebP…) or to PNG. Photos come out upright, the copies go in a new subfolder, and the originals are left alone. HEIC photos need the free *HEIF Image Extensions* from the Microsoft Store.
+- Every release now also runs a feature check on a real Windows machine: Strata reads a set of test PDFs and Office files, resizes test photos and looks up the drives, and the release is held back if any answer is wrong.
