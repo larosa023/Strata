@@ -557,7 +557,7 @@ static bool EditAction(CustomAction& a, bool isNew) {
         d.fields = {{L"Name", name, L"Open in VS Code"}, {L"Program", program, L"code, notepad.exe or a full path"}, {L"Arguments", args, L"{paths}"}};
         d.checkbox = L"Run as administrator";
         d.checked = admin;
-        d.buttons = {{2, L"Browse 26"}, {0, L"Cancel"}, {1, isNew ? L"Add" : L"Save", true}};
+        d.buttons = {{2, L"Browse\u2026"}, {0, L"Cancel"}, {1, isNew ? L"Add" : L"Save", true}};
         d.cancelId = 0;
         d.width = 520;
         DlgResult r = ShowDialog(g_hwnd, d);
