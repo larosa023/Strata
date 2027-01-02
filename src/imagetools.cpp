@@ -60,6 +60,7 @@ static HRESULT ConvertOne(IWICImagingFactory* wic, const ImageJob& job, const st
     GUID srcFmt = GUID_ContainerFormatJpeg;
     if (SUCCEEDED(hr)) { dec->GetContainerFormat(&srcFmt); cur = frame; cur->AddRef(); }
     // upright by EXIF orientation (JPEG /app1, TIFF/HEIC /ifd)
+    WICBitmapTransformOptions opt = WICBitmapTransformRotate0;
     if (SUCCEEDED(hr)) {
         IWICMetadataQueryReader* meta = nullptr;
         if (SUCCEEDED(frame->GetMetadataQueryReader(&meta)) && meta) {
@@ -72,7 +73,6 @@ static HRESULT ConvertOne(IWICImagingFactory* wic, const ImageJob& job, const st
                 PropVariantClear(&pv);
             }
             meta->Release();
-            WICBitmapTransformOptions opt = WICBitmapTransformRotate0;
             switch (o) {
                 case 2: opt = WICBitmapTransformFlipHorizontal; break;
                 case 3: opt = WICBitmapTransformRotate180; break;
@@ -81,33 +81,41 @@ static HRESULT ConvertOne(IWICImagingFactory* wic, const ImageJob& job, const st
                 case 8: opt = WICBitmapTransformRotate270; break;
                 default: break;
             }
-            if (opt != WICBitmapTransformRotate0 && SUCCEEDED(wic->CreateBitmapFlipRotator(&rot)) && SUCCEEDED(rot->Initialize(cur, opt))) {
-                cur->Release();
-                cur = rot;
-                cur->AddRef();
-            }
         }
     }
+    bool turned = opt == WICBitmapTransformRotate90 || opt == WICBitmapTransformRotate270;
     UINT w = 0, h = 0;
     if (SUCCEEDED(hr)) hr = cur->GetSize(&w, &h);
     if (SUCCEEDED(hr) && (w == 0 || h == 0)) hr = WINCODEC_ERR_BADIMAGE;
     if (SUCCEEDED(hr)) {
-        UINT nw = w, nh = h;
+        UINT dw = turned ? h : w, dh = turned ? w : h;   // the size as it's shown
+        UINT nw = dw, nh = dh;
         if (job.maxSide > 0) {
-            UINT longSide = w > h ? w : h;
+            UINT longSide = dw > dh ? dw : dh;
             if (longSide > (UINT)job.maxSide) {
                 double f = (double)job.maxSide / longSide;
-                nw = (UINT)(w * f + 0.5); nh = (UINT)(h * f + 0.5);
+                nw = (UINT)(dw * f + 0.5); nh = (UINT)(dh * f + 0.5);
             }
         } else if (job.percent > 0 && job.percent != 100) {
-            nw = (UINT)(w * job.percent / 100.0 + 0.5); nh = (UINT)(h * job.percent / 100.0 + 0.5);
+            nw = (UINT)(dw * job.percent / 100.0 + 0.5); nh = (UINT)(dh * job.percent / 100.0 + 0.5);
         }
         if (nw < 1) nw = 1;
         if (nh < 1) nh = 1;
-        if (nw != w || nh != h) {
+        // scale first, straight from the decoder (it reads the file once, top to bottom), then turn:
+        // turning first makes the decoder go through a JPEG again for every strip (a minute for a 12 MP photo)
+        UINT sw = turned ? nh : nw, sh = turned ? nw : nh;
+        if (sw != w || sh != h) {
             hr = wic->CreateBitmapScaler(&sc);
-            if (SUCCEEDED(hr)) hr = sc->Initialize(cur, nw, nh, WICBitmapInterpolationModeFant);
+            if (SUCCEEDED(hr)) hr = sc->Initialize(cur, sw, sh, WICBitmapInterpolationModeFant);
             if (SUCCEEDED(hr)) { cur->Release(); cur = sc; cur->AddRef(); }
+        }
+        if (SUCCEEDED(hr) && opt != WICBitmapTransformRotate0) {
+            IWICBitmap* mem = nullptr;
+            hr = wic->CreateBitmapFromSource(cur, WICBitmapCacheOnLoad, &mem);   // the (smaller) picture in memory
+            if (SUCCEEDED(hr)) hr = wic->CreateBitmapFlipRotator(&rot);
+            if (SUCCEEDED(hr)) hr = rot->Initialize(mem, opt);
+            if (mem) mem->Release();
+            if (SUCCEEDED(hr)) { cur->Release(); cur = rot; cur->AddRef(); }
         }
     }
     // output format: keep PNG/JPG/BMP/GIF/TIFF as they are unless asked; everything else becomes JPG

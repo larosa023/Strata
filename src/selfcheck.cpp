@@ -106,7 +106,7 @@ int RunSelfCheck(const std::wstring& dir, const std::wstring& reportPath) {
         GUID fmt{};
         bool sized = ok && ImageSize(out, w, h, fmt);
         bool isJpg = IsEqualGUID(fmt, GUID_ContainerFormatJpeg);
-        bool pass = sized && w == c.wantW && h == c.wantH && isJpg == c.wantJpg;
+        bool pass = sized && w == c.wantW && h == c.wantH && isJpg == c.wantJpg && ti < 15000;   // and not slow
         char buf[256];
         snprintf(buf, sizeof buf, "image %s preset %d -> %ux%u %s (expected %ux%u %s)  [%lu ms]%s%s", ToUtf8(c.file).c_str(), c.preset, w, h,
                  sized ? (isJpg ? "JPG" : "PNG") : "-", c.wantW, c.wantH, c.wantJpg ? "JPG" : "PNG", (unsigned long)ti, err.empty() ? "" : "  ", ToUtf8(err).c_str());
