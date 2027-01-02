@@ -7,7 +7,7 @@ Part of the larosa023 suite of lightweight Windows apps (Foyer, Faderly, Ember, 
 
 *Recorded from Strata 0.6.0 on a Windows machine with sample folders ([video version](docs/preview.mp4)).*
 
-**Status: v0.7.0.** Strata has:
+**Status: v0.7.1.** Strata has:
 - **split screen** with up to four folders in one window (drag a tab onto a pane to split), F5/F6, a transfer queue with undo, and batch rename
 - whole-PC search with filters and saved searches, and **search inside files** (PDFs, Word, Excel, PowerPoint) that says which page matched
 - **find a tab** across every Strata window, new windows from any folder, and a **hover preview**
@@ -61,7 +61,7 @@ Command line: `Strata.exe "D:\Projects"` opens a folder in a new tab · `--tray`
 | **Focus** | **Ctrl+Shift+F** shows only PDFs, drawings, Office files, images, recent changes, a tag, or the same type as the selection. The filter stays while you browse; Esc or the chip's ✕ shows everything again |
 | **What changed** | **Ctrl+Shift+H** lists every file in this folder and its subfolders changed since your last visit, today, this week, this month, or since a date |
 | **Versions** | `Plans_rev1/rev2/rev3.pdf`, `(2)`, `- Copy` and dated copies stack under the newest. Click "3 versions", or press → / ←, to expand or collapse |
-| **Tabs** | Ctrl+T new · Ctrl+W close · Ctrl+Shift+T reopen closed · Ctrl+Tab / Ctrl+1…9 · drag to reorder · **drag a tab out of the window to open it in its own window** (or onto another Strata window to move it there), or onto a pane to split · right-click → **Lock tab to this folder** or **Tab color** |
+| **Tabs** | Ctrl+T new (the folder you're in, or your start page: Settings → General) · Ctrl+W close · Ctrl+Shift+T reopen closed · Ctrl+Tab / Ctrl+1…9 · drag to reorder · **drag a tab out of the window to open it in its own window** (or onto another Strata window to move it there), or onto a pane to split · right-click → **Lock tab to this folder** or **Tab color** |
 | **Navigate** | Enter or double-click opens (zips open like folders) · Backspace or Alt+↑ goes up · Alt+← / Alt+→ · Ctrl+L types a path · type a name to jump to it |
 | **Search** | Ctrl+K. In a folder, typing filters and **Enter** searches subfolders. On This PC it searches every drive: through [Everything](https://www.voidtools.com/) if it's running, otherwise through Strata's own index. Right-click → **Save search** for a smart folder |
 | **Search inside files** | **Ctrl+Shift+K** (or right-click a folder → Analyze → **Search inside files here**) finds words *inside* PDFs, Word, Excel, PowerPoint, OpenDocument and text files in this folder and its subfolders. The Location column says where: *Page 3*, *Slides 2, 5*, *Budget, row 14*, *Line 80*, with the text around the match. Type `content:"retaining wall"` in the search box to do the same, and mix it with other filters (`content:rebar type:pdf modified:30d`). Password-protected and scanned PDFs have no text to read |

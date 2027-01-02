@@ -1,10 +1,5 @@
-## Strata 0.7.0
+## Strata 0.7.1
 
-- **Search inside files:** press **Ctrl+Shift+K** (or right-click a folder → Analyze → **Search inside files here**) and type a few words. Strata reads the PDFs, Word, Excel, PowerPoint, OpenDocument and text files in the folder and its subfolders, and the Location column says where each match is, with the text around it: *Page 3*, *Pages 2, 7, 12*, *Slide 4*, *Budget, row 14*, *Line 80*. It works in the search box too: `content:"retaining wall" type:pdf`. Files already read are remembered until they change, so searching again is quick. Password-protected PDFs and scanned pages (pictures of text) can't be read.
-- **Find a tab:** **Ctrl+Shift+O** lists the tabs of every Strata window. Type part of a folder name and press Enter to go there, even when it's in another window.
-- **New windows:** right-click a folder, pin or drive → **Open in new window**, right-click a tab → **Move to new window**, or press **Ctrl+N**.
-- **Hover preview:** rest the mouse on a file for a moment and a small card shows a picture of it, its size, type and date. Turn it off in Settings → Layout → Hover previews.
-- **Eject USB drives** from the sidebar with the new eject button (or right-click → Eject). Strata lets go of the drive first, and if something else is still using it, says so and names the program when Windows does.
-- **Drive health:** a yellow or red dot on a drive means it reports a problem, and Strata tells you once when that starts. Hover a drive for its model, temperature and how much of its life is used, or right-click → **Drive health**.
-- **Image tools:** select photos, right-click → **Images** → **Shrink for email**, resize to 1920 or 2560 px, half size, a custom size, **Convert to JPG** (HEIC, PNG, WebP…) or to PNG. Photos come out upright, the copies go in a new subfolder, and the originals are left alone. HEIC photos need the free *HEIF Image Extensions* from the Microsoft Store.
-- Every release now also runs a feature check on a real Windows machine: Strata reads a set of test PDFs and Office files, resizes test photos and looks up the drives, and the release is held back if any answer is wrong.
+- **Start page:** pick what Strata opens to in **Settings → General → Start page**: **This PC**, your **Home** folder, **Downloads**, or **A folder** you choose with **Browse…**. It's used whenever **Reopen my tabs** is off (and the very first time). If the folder you picked isn't there (a drive is unplugged, say), Strata opens This PC and tells you why.
+- **New tabs and windows open:** choose **Current folder** (as before) or **Start page** for Ctrl+T, the + button and Ctrl+N. **New tab** in the tray menu always opens the start page.
+- The release feature check now also starts Strata with a start folder picked and makes sure it opens there, and opens This PC when that folder is gone.

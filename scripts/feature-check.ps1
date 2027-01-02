@@ -7,6 +7,8 @@
 #     search inside files (Ctrl+Shift+K), the hover preview, the image menu, a new window (Ctrl+N) and
 #     finding a tab across windows (Ctrl+Shift+O). Strata has to stay alive and answering through all
 #     of it; screenshots of each step are saved in $Out.
+#  3. It starts Strata with a start folder picked (Settings > General > Start page) and checks that
+#     Strata opens there, and opens This PC when that folder is gone.
 param([string]$Exe = 'dist/Strata.exe', [string]$Fixtures = 'tests/fixtures', [string]$Out = 'feature-check')
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
@@ -175,5 +177,43 @@ if (Test-Path $log) {
   if (-not $fail -and (Select-String -Path $log -Pattern 'CRASH' -Quiet)) { $fail = 'strata.log reports a crash' }
 }
 KillStrata
+
+# ---- 3. the start page: with "Reopen my tabs" off, Strata opens to the start folder picked in Settings,
+#         and to This PC (with a note) when that folder isn't there any more
+function StartPageRun($folder, $want, $name) {
+  $sp = Join-Path $env:RUNNER_TEMP 'strata-start-page'
+  Remove-Item -Recurse -Force $sp -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Force -Path (Join-Path $sp 'data') | Out-Null
+  Copy-Item $Exe (Join-Path $sp 'Strata.exe')
+  New-Item -ItemType File -Path (Join-Path $sp 'portable') | Out-Null
+  $cfg = @{ tourDone = $true; autoCheck = $false; autoInstall = $false; restoreSession = $false; startPage = 'folder'; startFolder = $folder } | ConvertTo-Json
+  Set-Content -Path (Join-Path $sp 'data\config.json') -Value $cfg -Encoding utf8
+  $sproc = Start-Process -FilePath (Join-Path $sp 'Strata.exe') -WorkingDirectory $sp -PassThru
+  $w = $null; $deadline = (Get-Date).AddSeconds(45)
+  while (-not $w -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 500
+    $sproc.Refresh(); if ($sproc.HasExited) { throw "Strata exited before showing a window with a start folder set (exit code $($sproc.ExitCode))" }
+    $w = [Win]::Visible([uint32]$sproc.Id) | Where-Object { $_.Cls -eq 'StrataMain' -and $_.Wd -ge 400 } | Select-Object -First 1
+  }
+  if (-not $w) { throw 'no Strata window appeared with a start folder set' }
+  Start-Sleep -Seconds 3
+  $sproc.Refresh(); if ($sproc.HasExited) { throw "Strata closed (crashed) after opening to its start page (exit code $($sproc.ExitCode))" }
+  if (-not [Win]::Answers($w.H, 8000)) { throw 'Strata stopped responding after opening to its start page' }
+  [void](WindowShot $w.H $name)
+  KillStrata
+  $slog = Join-Path $sp 'data\strata.log'
+  $line = if (Test-Path $slog) { Select-String -Path $slog -Pattern 'Start page \(' | Select-Object -Last 1 } else { $null }
+  Write-Host "Start page log: $line"
+  if (-not $line -or -not $line.Line.EndsWith($want)) { throw "Strata didn't open to its start page (wanted $want)" }
+  if (Select-String -Path $slog -Pattern 'CRASH' -Quiet) { throw 'strata.log reports a crash after opening to its start page' }
+}
+if (-not $fail) {
+  try {
+    StartPageRun $fix $fix 'feature-start-folder.png'
+    StartPageRun (Join-Path $root 'no-such-folder') 'This PC' 'feature-start-missing.png'
+    Write-Host 'Strata opened to the start folder, and to This PC when the folder was missing.'
+  } catch { $fail = "$_" }
+  KillStrata
+}
 if ($fail) { Write-Host "::error::Feature check failed: $fail"; exit 1 }
 Write-Host 'Feature check passed.'

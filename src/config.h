@@ -135,6 +135,9 @@ struct Config {
     std::vector<SessionTab> session;
     int sessionActive = 0;
     bool restoreSession = true;
+    std::wstring startPage = L"thispc";   // what Strata opens to (when not reopening tabs): thispc, home, downloads, folder
+    std::wstring startFolder;             // the folder picked when startPage == folder
+    bool newTabStartPage = false;         // new tabs and windows open the start page (off: the folder you're in)
     bool stackVersions = true;            // Plans_rev1 / rev2 / rev3 collapse into one row
     bool soundOnFinish = true;            // soft chime when a long transfer finishes
     bool notifyOnFinish = true;           // toast (and a Windows notification when Strata isn't in front)

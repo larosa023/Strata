@@ -15,6 +15,7 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <shellscalingapi.h>
 #include <dwmapi.h>
 #include "index.h"
@@ -113,6 +114,41 @@ static std::wstring PickFile(bool save, const wchar_t* defName, const wchar_t* f
     return ok ? std::wstring(path) : L"";
 }
 
+// Windows' folder picker (Settings > General > Start page > Browse). "" when cancelled.
+static std::wstring PickFolder(const std::wstring& start) {
+    std::wstring result;
+    IFileOpenDialog* dlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return result;
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    dlg->SetTitle(L"Pick Strata's start folder");
+    if (!start.empty()) {
+        IShellItem* at = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr, IID_PPV_ARGS(&at)))) { dlg->SetFolder(at); at->Release(); }
+    }
+    if (SUCCEEDED(dlg->Show(g_hwnd))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&item))) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) result = p;
+            CoTaskMemFree(p);
+            item->Release();
+        }
+    }
+    dlg->Release();
+    return result;
+}
+
+// Picks the start folder; true when one was chosen
+static bool PickStartFolder() {
+    std::wstring f = PickFolder(g_config.startFolder);
+    if (f.empty()) return false;
+    g_config.startFolder = f;
+    g_config.startPage = L"folder";
+    return true;
+}
+
 // ============================================================ text prompt
 bool PromptText(HWND owner, const std::wstring& title, const std::wstring& prompt, std::wstring& value) {
     return TextDialog(owner, title, prompt, value, L"OK");
@@ -152,8 +188,22 @@ static void BuildGeneral(std::vector<Ctl>& v) {
                        [] { return StartWithWindowsEnabled(); }, [](bool b) { SetStartWithWindows(b); if (b) g_config.keepInTray = true; Changed(); }));
     v.push_back(Toggle(L"Keep running in the tray", L"Closing the window keeps Strata ready in the tray for instant opening.",
                        [] { return g_config.keepInTray; }, [](bool b) { g_config.keepInTray = b; Changed(); }));
-    v.push_back(Toggle(L"Reopen my tabs", L"Restore the tabs and panes you had open last time.",
+    v.push_back(Toggle(L"Reopen my tabs", L"Restore the tabs and panes you had open last time. Off: Strata opens to your start page.",
                        [] { return g_config.restoreSession; }, [](bool b) { g_config.restoreSession = b; Changed(); }));
+    v.push_back(Choice(L"Start page", nullptr, {L"This PC", L"Home", L"Downloads", L"A folder"},
+                       [] { return IndexOf(g_config.startPage, {L"thispc", L"home", L"downloads", L"folder"}); },
+                       [](int i) {
+                           const wchar_t* o[] = {L"thispc", L"home", L"downloads", L"folder"};
+                           if (i == 3 && g_config.startFolder.empty()) { if (!PickStartFolder()) return; }   // pick one straight away
+                           else g_config.startPage = o[i];
+                           Changed();
+                           BuildPage();
+                       }));
+    if (g_config.startPage == L"folder")
+        v.push_back(Buttons(L"Start folder", g_config.startFolder.empty() ? L"Pick the folder Strata opens to." : g_config.startFolder.c_str(),
+                            {{L"Browse\u2026", [] { if (PickStartFolder()) { Changed(); BuildPage(); } }}}, 0));
+    v.push_back(Choice(L"New tabs and windows open", nullptr, {L"Current folder", L"Start page"},
+                       [] { return g_config.newTabStartPage ? 1 : 0; }, [](int i) { g_config.newTabStartPage = i == 1; Changed(); }));
     v.push_back(Header(L"Default file manager"));
     v.push_back(Toggle(L"Open folders with Strata", L"Win+E, double-clicking folders and \"Open\" on folders use Strata. File Explorer still works, "
                        L"and if Strata ever fails to open a folder, Explorer opens it instead.",

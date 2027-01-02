@@ -112,7 +112,7 @@ static const BoolField kBools[] = {
     {L"autoCheck", &Config::autoCheck}, {L"autoInstall", &Config::autoInstall}, {L"restoreSession", &Config::restoreSession},
     {L"stackVersions", &Config::stackVersions}, {L"soundOnFinish", &Config::soundOnFinish}, {L"notifyOnFinish", &Config::notifyOnFinish},
     {L"compareContents", &Config::compareContents}, {L"compareOnlyDiffs", &Config::compareOnlyDiffs},
-    {L"tourDone", &Config::tourDone},
+    {L"tourDone", &Config::tourDone}, {L"newTabStartPage", &Config::newTabStartPage},
 };
 
 static const StrField kStrs[] = {
@@ -129,6 +129,8 @@ static const StrField kStrs[] = {
     {L"fontFamily", &Config::fontFamily, {}},
     {L"notifiedVersion", &Config::notifiedVersion, {}},
     {L"split", &Config::split, {}},
+    {L"startPage", &Config::startPage, {L"thispc", L"home", L"downloads", L"folder"}},
+    {L"startFolder", &Config::startFolder, {}},
 };
 
 static const FloatField kFloats[] = {

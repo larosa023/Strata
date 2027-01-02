@@ -1566,6 +1566,51 @@ static bool OpenNewWindow(const std::wstring& left, const std::wstring& right, u
     return true;
 }
 
+static std::wstring KnownFolderPath(REFKNOWNFOLDERID id) {
+    PWSTR p = nullptr;
+    std::wstring r;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p))) r = p;
+    CoTaskMemFree(p);
+    return r;
+}
+
+// The folder Strata opens to (Settings > General > Start page). "" = This PC. A picked folder that
+// isn't there any more (deleted, drive unplugged) falls back to This PC and sets *missing.
+static std::wstring StartPagePath(bool* missing = nullptr) {
+    const std::wstring& s = g_config.startPage;
+    if (s == L"home") return KnownFolderPath(FOLDERID_Profile);
+    if (s == L"downloads") return KnownFolderPath(FOLDERID_Downloads);
+    if (s == L"folder" && !g_config.startFolder.empty()) {
+        if (IsDirectory(g_config.startFolder)) return g_config.startFolder;
+        if (missing) *missing = true;
+    }
+    return L"";
+}
+// The second pane beside the start page: your home folder beside This PC, This PC beside anything else
+static std::wstring StartPageSecond(const std::wstring& first) { return first.empty() ? KnownFolderPath(FOLDERID_Profile) : L""; }
+
+// A new tab (Ctrl+T, the + button, the menu): the folder you're in, or the start page when
+// Settings > General > "New tabs and windows open" is set to Start page
+static void NewTab() {
+    if (g_config.newTabStartPage) {
+        std::wstring first = StartPagePath(), second = StartPageSecond(first);
+        AddTab(first, true, g_active + 1, &second, 0);
+    } else {
+        AddTab(T().path, true, g_active + 1);
+    }
+}
+
+// A new window (Ctrl+N): the folders you're in, like File Explorer, or the start page (same setting)
+static void NewWindow() {
+    if (g_config.newTabStartPage) {
+        std::wstring first = StartPagePath();
+        OpenNewWindow(first, StartPageSecond(first), 0, false, nullptr);
+    } else {
+        Tab& tb = TB();
+        OpenNewWindow(T().path, tb.pane[tb.active == 0 ? 1 : 0].path, 0, false, nullptr);
+    }
+}
+
 // Moves tab i into a new window of its own (right-click a tab > Move to new window)
 static void MoveTabToNewWindow(int i) {
     if (i < 0 || i >= (int)g_tabs.size()) return;
@@ -4754,7 +4799,7 @@ static void AppMenu(POINT pt) {
     if (cmd >= 200 && cmd < 203) { g_config.backdrop = backs[cmd - 200]; ConfigSave(); ApplyTheme(); return; }
     if (SplitMenuCommand(cmd)) { Redraw(); return; }
     switch (cmd) {
-        case 1: AddTab(T().path, true, g_active + 1); break;
+        case 1: NewTab(); break;
         case 2: ReopenClosedTab(); break;
         case 10: g_config.showHidden = !g_config.showHidden; ConfigSave(); for (auto& tb_ : g_tabs) for (auto& t : tb_.pane) BuildView(t); break;
         case 11: g_config.showExtensions = !g_config.showExtensions; ConfigSave(); break;
@@ -5943,7 +5988,7 @@ static bool GlobalShortcut(UINT vk, bool ctrl, bool shift, bool alt) {
     Pane& t = T();
     if (ctrl && !alt) {
         switch (vk) {
-            case 'T': if (shift) ReopenClosedTab(); else AddTab(t.path, true, g_active + 1); return true;
+            case 'T': if (shift) ReopenClosedTab(); else NewTab(); return true;
             case 'W': if (shift && DualMode()) { SplitClose(TB().active); return true; } CloseTab(g_active); return true;
             case VK_F4: CloseTab(g_active); return true;
             case VK_TAB: ActivateTab((g_active + (shift ? -1 : 1) + (int)g_tabs.size()) % (int)g_tabs.size()); return true;
@@ -6131,7 +6176,7 @@ static void OnKeyDown(UINT vk) {
             case 'V': DoPaste(t.path); return;
             case 'N':
                 if (shift) NewFolder();
-                else { Tab& tb = TB(); OpenNewWindow(t.path, tb.pane[tb.active == 0 ? 1 : 0].path, 0, false, nullptr); }   // like File Explorer
+                else NewWindow();   // like File Explorer (or the start page, Settings > General)
                 return;
             default: break;
         }
@@ -6554,7 +6599,7 @@ static void OnLButtonUp(float x, float y) {
     switch (z.kind) {
         case ZTabClose: CloseTab(z.idx); break;
         case ZPaneClose: SplitClose(z.idx); break;
-        case ZNewTab: AddTab(t.path, true, g_active + 1); break;
+        case ZNewTab: NewTab(); break;
         case ZCapMin: ShowWindow(g_hwnd, SW_MINIMIZE); break;
         case ZCapMax: ShowWindow(g_hwnd, IsZoomed(g_hwnd) ? SW_RESTORE : SW_MAXIMIZE); break;
         case ZCapClose: PostMessageW(g_hwnd, WM_CLOSE, 0, 0); break;
@@ -7978,7 +8023,7 @@ static void PaletteBuild() {
     bool sel = SelectedCount(t) > 0;
     bool dual = DualMode();
     // tabs and going places
-    add(L"New tab", L"Ctrl+T", L"open tab", 0xE710, [] { AddTab(T().path, true, g_active + 1); });
+    add(L"New tab", L"Ctrl+T", L"open tab", 0xE710, [] { NewTab(); });
     add(L"Reopen closed tab", L"Ctrl+Shift+T", L"undo close restore", 0xE777, [] { ReopenClosedTab(); }, !g_closedTabs.empty());
     add(L"Close tab", L"Ctrl+W", nullptr, 0xE711, [] { CloseTab(g_active); });
     add(L"Next tab", L"Ctrl+Tab", L"switch", 0xE76C, [] { ActivateTab((g_active + 1) % (int)g_tabs.size()); }, g_tabs.size() > 1);
@@ -7994,7 +8039,7 @@ static void PaletteBuild() {
                 v.push_back(std::move(c));
             }
     add(L"Find a tab", L"Ctrl+Shift+O", L"search tabs switch windows list", 0xE71E, [] { PaletteOpenTabs(); });
-    add(L"New window", L"Ctrl+N", L"open window another", 0xE737, [] { Tab& tb = TB(); OpenNewWindow(T().path, tb.pane[tb.active == 0 ? 1 : 0].path, 0, false, nullptr); });
+    add(L"New window", L"Ctrl+N", L"open window another", 0xE737, [] { NewWindow(); });
     add(L"Move this tab to a new window", nullptr, L"tear off detach window", 0xE737, [] { MoveTabToNewWindow(g_active); });
     add(L"Search", L"Ctrl+K", L"find files", 0xE721, [] { FocusSearch(); });
     add(L"Search inside files", L"Ctrl+Shift+K", L"content text words pdf word excel powerpoint document find in files grep", 0xE8A1, [] { SearchInsideFiles(); });
@@ -8630,7 +8675,7 @@ void TrayOnMessage(HWND owner, LPARAM lp) {
     UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, owner, nullptr);
     DestroyMenu(m);
     if (cmd == 1) ShowMainWindow();
-    else if (cmd == 2) { ShowMainWindow(); AddTab(L"", true, g_active + 1); }
+    else if (cmd == 2) { ShowMainWindow(); std::wstring first = StartPagePath(), second = StartPageSecond(first); AddTab(first, true, g_active + 1, &second, 0); }
     else if (cmd == 3) SettingsOpen(-1);
     else if (cmd == 4) PostMessageW(g_hwnd, WM_CLOSE, 1, 0);
     else if (cmd >= 100 && cmd < 100 + g_config.pins.size()) { ShowMainWindow(); AddTab(g_config.pins[cmd - 100].path, true, g_active + 1); }
@@ -9234,13 +9279,12 @@ HWND MainCreate(HINSTANCE inst, const std::vector<std::wstring>& openPaths, bool
         }
     int active = g_secondary ? 0 : std::clamp(g_config.sessionActive, 0, std::max(0, (int)g_tabs.size() - 1));
     for (auto& p : openPaths) { MainOpenPath(p, true); active = (int)g_tabs.size() - 1; }
+    bool startMissing = false;
     if (g_tabs.empty()) {
-        // first run: This PC on the left, your profile folder on the right
-        PWSTR prof = nullptr;
-        std::wstring right;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &prof))) right = prof;
-        CoTaskMemFree(prof);
-        AddTab(L"", false, -1, &right, 0);
+        // the start page (Settings > General > Start page; This PC with your home folder beside it by default)
+        std::wstring first = StartPagePath(&startMissing), second = StartPageSecond(first);
+        Log(L"Start page (%ls): %ls", g_config.startPage.c_str(), first.empty() ? L"This PC" : first.c_str());
+        AddTab(first, false, -1, &second, 0);
     }
     g_active = std::clamp(active, 0, (int)g_tabs.size() - 1);
     WatchActive();
@@ -9256,6 +9300,7 @@ HWND MainCreate(HINSTANCE inst, const std::vector<std::wstring>& openPaths, bool
         if (g_configFirstRun && !g_config.tourDone && !g_secondary) SetTimer(g_hwnd, TIMER_TOUR, 700, nullptr);
     }
     if (!CrashGuardMessage().empty()) SetStatus(CrashGuardMessage());
+    if (startMissing) SetStatus(L"Your start folder " + g_config.startFolder + L" isn't there, so Strata opened This PC");
     if (!AutoUpdateFailedVersion().empty())
         SetStatus(L"The update to " + AutoUpdateFailedVersion() + L" didn't start, so Strata " STRATA_VERSION L" was restored");
     return g_hwnd;
