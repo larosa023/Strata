@@ -11,7 +11,8 @@
 #   big folder open a folder of 20,000 files and 400 subfolders: time until it answers, CPU over the
 #              first 12 seconds (listing, icons, folder sizes), memory afterwards
 #   scrolling  6 seconds of mouse-wheel scrolling through that folder: CPU used (lower = cheaper frames)
-#   index      the whole-PC index turned on with a 1.5 million entry index on disk: memory once loaded
+#   index      the whole-PC index turned on with a 1.5 million entry index on disk: memory once loaded,
+#              then CPU used over 15 seconds of doing nothing (0.8.0 on: with the drives being watched)
 # Each scenario runs 3 times per build, alternating, and the median is reported. Results go to
 # $Out\perf.md (also the job summary) and to the log as lines starting "PERF|".
 param([string]$Old, [string]$New = 'dist/Strata.exe', [string]$Out = 'perf', [int]$Runs = 3, [string]$OldLabel = 'last release')
@@ -49,8 +50,10 @@ public static class PW {
     long lp = ((long)(ushort)y << 16) | (ushort)x;
     PostMessage(h, 0x020A, (IntPtr)wp, (IntPtr)lp);
   }
-  // A synthetic index.bin (format version 1): `folders` folders under C:\ with `perFolder` files each
-  public static void WriteIndex(string path, int folders, int perFolder) {
+  // A synthetic index.bin: `folders` folders under C:\ with `perFolder` files each. Format version 1 for
+  // builds before 0.8.0, 2 after (same layout; 2 also keeps each folder's "contents changed" time, so the
+  // root carries C:\'s real one and a 0.8.0 build's catch-up pass doesn't read the whole drive).
+  public static void WriteIndex(string path, int folders, int perFolder, uint version, ulong rootTime) {
     var names = new StringBuilder();
     var entries = new MemoryStream();
     var w = new BinaryWriter(entries);
@@ -62,6 +65,7 @@ public static class PW {
       names.Append(name);
     };
     add(uint.MaxValue, "C:\\", 1, 0);
+    entries.Position = 24; w.Write(rootTime); entries.Position = entries.Length;
     for (int f = 0; f < folders; ++f) {
       uint dir = (uint)(entries.Length / 32);
       add(0, "Folder " + f.ToString("D5") + " Project Files", 1, 0);
@@ -71,7 +75,7 @@ public static class PW {
     w.Flush();
     using (var fs = File.Create(path)) {
       var o = new BinaryWriter(fs);
-      o.Write(0x58444E53u); o.Write(1u); o.Write((ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+      o.Write(0x58444E53u); o.Write(version); o.Write((ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
       o.Write((ulong)(entries.Length / 32)); o.Write((ulong)names.Length);
       entries.Position = 0; entries.CopyTo(fs);
       o.Write(Encoding.Unicode.GetBytes(names.ToString()));
@@ -97,7 +101,10 @@ for ($d = 0; $d -lt 400; ++$d) {
   for ($i = 0; $i -lt 25; ++$i) { [IO.File]::WriteAllBytes((Join-Path $sub "part $i.bin"), (New-Object byte[] (1024 * ($i + 1)))) }
 }
 $indexFile = Join-Path $work 'index.bin'
-[PW]::WriteIndex($indexFile, 1500, 1000)
+$index2File = Join-Path $work 'index2.bin'
+$rootTime = [uint64](Get-Item 'C:\').LastWriteTimeUtc.ToFileTimeUtc()
+[PW]::WriteIndex($indexFile, 1500, 1000, 1, $rootTime)
+[PW]::WriteIndex($index2File, 1500, 1000, 2, $rootTime)
 Write-Host ("Synthetic index: {0:N0} MB on disk" -f ((Get-Item $indexFile).Length / 1MB))
 
 function Json($s) { ($s -replace '\\', '\\') }
@@ -111,7 +118,12 @@ function Setup($exe, $name, [string]$folder, [bool]$index) {
   $cfg = '{"tourDone":true,"autoCheck":false,"autoInstall":false,"restoreSession":true,"useIndex":' + ($index.ToString().ToLower()) +
          ',"window":{"left":40,"top":20,"right":1000,"bottom":740,"maximized":false},"session":{"tabs":[' + $tabs + '],"active":0}}'
   Set-Content -Path (Join-Path $root 'data\config.json') -Value $cfg -Encoding utf8
-  if ($index) { Copy-Item $indexFile (Join-Path $root 'data\index.bin') }
+  if ($index) {
+    # a build that knows format 2 (0.8.0 on) gets that one; older builds only read format 1
+    $v = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $exe).Path)
+    $two = $v.FileMajorPart -gt 0 -or $v.FileMinorPart -ge 8
+    Copy-Item ($(if ($two) { $index2File } else { $indexFile })) (Join-Path $root 'data\index.bin')
+  }
   return $root
 }
 function Stop-Strata { Get-Process -Name Strata -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 800 }
@@ -175,6 +187,8 @@ for ($run = 1; $run -le $Runs; ++$run) {
     $s = Start-Strata $r
     Start-Sleep -Seconds 12
     $m = Mem $s.P; Add $b 'index_workingset_mb' $m.WS; Add $b 'index_private_mb' $m.Priv
+    $c0 = Cpu $s.P; Start-Sleep -Seconds 15; $c1 = Cpu $s.P
+    Add $b 'index_idle_cpu_ms_per_15s' ($c1 - $c0)
     Close-Strata $s
   }
 }
@@ -188,6 +202,7 @@ $labels = [ordered]@{
   bigfolder_workingset_mb = 'Big folder: working set (MB)'; bigfolder_private_mb = 'Big folder: private memory (MB)'
   scroll_cpu_ms_per_6s = 'Scrolling 6 s: CPU time (ms)'
   index_workingset_mb = 'Index on (1.5M items): working set (MB)'; index_private_mb = 'Index on (1.5M items): private memory (MB)'
+  index_idle_cpu_ms_per_15s = 'Index on, idle: CPU time over 15 s (ms)'
 }
 $md = "| Measure | $OldLabel (old) | this build (new) | change |`n|---|---:|---:|---:|`n"
 foreach ($k in $labels.Keys) {

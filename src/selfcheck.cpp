@@ -5,6 +5,7 @@
 #include "doctext.h"
 #include "imagetools.h"
 #include "storage.h"
+#include "index.h"
 #include <wincodec.h>
 #include <fstream>
 #include <sstream>
@@ -127,6 +128,18 @@ int RunSelfCheck(const std::wstring& dir, const std::wstring& reportPath) {
     for (auto& x : extras)
         rep << "      " << ToUtf8(x.root) << "  model=" << ToUtf8(x.model) << "  bus=" << ToUtf8(x.bus) << "  ejectable=" << x.ejectable
             << "  health=" << x.health << " " << ToUtf8(x.healthWhy) << "  temp=" << x.tempC << "  worn=" << x.wornPct << "  hours=" << x.powerOnHours << "\n";
+
+    // 4. the whole-PC index keeps up with changes as they happen (the live index, on a test folder)
+    {
+        std::string ir;
+        DWORD ti = GetTickCount();
+        int bad = IndexSelfCheck(std::wstring(tmp) + L"strata-selfcheck-index", ir);
+        std::istringstream lines(ir);
+        std::string one;
+        while (std::getline(lines, one)) { ++checks; rep << one << "\n"; }
+        fails += bad;
+        rep << "      live index check took " << (GetTickCount() - ti) << " ms\n";
+    }
 
     rep << "      self-check took " << (GetTickCount() - started) << " ms\n";
     rep << (fails ? "RESULT FAIL " : "RESULT PASS ") << (checks - fails) << "/" << checks << "\n";
