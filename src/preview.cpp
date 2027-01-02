@@ -250,7 +250,11 @@ static void ThumbWorker() {
         auto* r = new ThumbResult;
         r->path = job.first;
         r->px = job.second;
-        r->ok = ShellThumb(job.first, job.second, r->img, false);
+        // Windows' own thumbnail; for a picture without one (thumbnails turned off, or not made yet) decode the
+        // picture itself; the file type's icon only as a last resort
+        r->ok = ShellThumb(job.first, job.second, r->img, true);
+        if (!r->ok && IsImageFile(job.first)) { UINT w = 0, h = 0; r->ok = DecodeImage(job.first, r->img, job.second, &w, &h); }
+        if (!r->ok) r->ok = ShellThumb(job.first, job.second, r->img, false);
         {
             std::lock_guard<std::mutex> l(g_tLock);
             g_tPending.erase(ToLower(job.first));

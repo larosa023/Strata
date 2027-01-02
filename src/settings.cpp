@@ -357,7 +357,8 @@ static void BuildSearch(std::vector<Ctl>& v) {
     if (!ev) v.push_back(Buttons(L"Get Everything", L"A free, tiny search engine that indexes your drives in seconds.",
                                  {{L"Open voidtools.com", [] { ShellOpen(L"https://www.voidtools.com/"); }}}));
     v.push_back(Toggle(L"Strata's own index", L"Without Everything, Strata keeps its own list of every file on your fixed drives so search is instant. "
-                       L"It builds in the background at low priority and uses about 100 MB of memory per million files.",
+                       L"It builds in the background at low priority, keeps up as files are saved, renamed, moved and deleted, "
+                       L"and uses about 120 MB of memory per million files.",
                        [] { return g_config.useIndex; }, [](bool b) { g_config.useIndex = b; Changed(); }));
     v.push_back(Info(IndexStatusText()));
     v.push_back(Toggle(L"Include network drives", L"Searching network drives is slow; leave this off unless you need it.",

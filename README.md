@@ -7,9 +7,11 @@ Part of the larosa023 suite of lightweight Windows apps (Foyer, Faderly, Ember, 
 
 *Recorded from Strata 0.6.0 on a Windows machine with sample folders ([video version](docs/preview.mp4)).*
 
-**Status: v0.7.2.** Strata has:
+**Status: v0.8.0.** Strata has:
 - **split screen** with up to four folders in one window (drag a tab onto a pane to split), F5/F6, a transfer queue with undo, and batch rename
-- whole-PC search with filters and saved searches, and **search inside files** (PDFs, Word, Excel, PowerPoint) that says which page matched
+- whole-PC search with filters and saved searches, with a **live index** (new, renamed and deleted files show up right away), and **search inside files** (PDFs, Word, Excel, PowerPoint) that says which page matched
+- a **photo view** (Ctrl+Shift+I): big square photos, newest first, under a heading for each month they were taken
+- **network drives and locations** in the sidebar, with whether each is online (an offline NAS never slows Strata down)
 - **find a tab** across every Strata window, new windows from any folder, and a **hover preview**
 - an **eject button** for USB drives and **drive health** warnings (temperature and wear in the tooltip)
 - **image tools**: shrink photos for email, resize, convert HEIC to JPG
@@ -63,7 +65,9 @@ Command line: `Strata.exe "D:\Projects"` opens a folder in a new tab · `--tray`
 | **Versions** | `Plans_rev1/rev2/rev3.pdf`, `(2)`, `- Copy` and dated copies stack under the newest. Click "3 versions", or press → / ←, to expand or collapse |
 | **Tabs** | Ctrl+T new (the folder you're in, or your start page: Settings → General) · Ctrl+W close · Ctrl+Shift+T reopen closed · Ctrl+Tab / Ctrl+1…9 · drag to reorder · **drag a tab out of the window to open it in its own window** (or onto another Strata window to move it there), or onto a pane to split · right-click → **Lock tab to this folder** or **Tab color** |
 | **Navigate** | Enter or double-click opens (zips open like folders) · Backspace or Alt+↑ goes up · Alt+← / Alt+→ · Ctrl+L types a path · type a name to jump to it |
-| **Search** | Ctrl+K. In a folder, typing filters and **Enter** searches subfolders. On This PC it searches every drive: through [Everything](https://www.voidtools.com/) if it's running, otherwise through Strata's own index. Right-click → **Save search** for a smart folder |
+| **Search** | Ctrl+K. In a folder, typing filters and **Enter** searches subfolders. On This PC it searches every drive: through [Everything](https://www.voidtools.com/) if it's running, otherwise through Strata's own index (**Settings → Search → Strata's own index**). The index keeps up live: a file you save, rename, move or delete shows up in search (or goes away) within a moment. It catches up on what changed while Strata was closed when it starts, and reads everything again once a day as a safety net. USB and network drives are read again every few hours instead. Right-click → **Save search** for a smart folder |
+| **Photo view** | **Ctrl+Shift+I**, the last button of the view switch, or View ▾ → **Photos**. Pictures and videos as big squares, newest first, under a heading for each month they were taken (the date the camera wrote; the file's date when there isn't one). Folders come first, other files last. Hover a photo for its name and the day it was taken. The **− +** buttons in the header, or **Ctrl + mouse wheel**, change the size. Each folder remembers it |
+| **Network** | The sidebar's **Network** section lists your mapped network drives and the network locations you added in File Explorer, each with a green (online) or red (offline) dot and its free space. A mapped drive that isn't connected shows **Not connected**: click it to connect. Strata checks each one on the side with a time limit, so a NAS that's switched off never holds up the sidebar, This PC or start-up. Right-click → **Check again** |
 | **Search inside files** | **Ctrl+Shift+K** (or right-click a folder → Analyze → **Search inside files here**) finds words *inside* PDFs, Word, Excel, PowerPoint, OpenDocument and text files in this folder and its subfolders. The Location column says where: *Page 3*, *Slides 2, 5*, *Budget, row 14*, *Line 80*, with the text around the match. Type `content:"retaining wall"` in the search box to do the same, and mix it with other filters (`content:rebar type:pdf modified:30d`). Password-protected and scanned PDFs have no text to read |
 | **Hover preview** | Rest the mouse on a file for a moment to see a picture of it with its size, type and date. Turn it off in Settings → Layout |
 | **Files** | F2 rename (with several selected: **batch rename** with live preview) · Del → Recycle Bin · Shift+Del delete · Ctrl+C/X/V · **Ctrl+Z undo** · Ctrl+Shift+N new folder · Ctrl+Shift+C copy path · Alt+Enter properties · drag and drop anywhere |
@@ -186,7 +190,8 @@ res/                icon, manifest, version resource
 - [x] **0.5** — split screen with up to four panes, a shorter themed right-click menu, pane headers
 - [x] **0.6** — command palette, first-run tour, animations from the animation hub, a Windows launch check before every release
 - [x] **0.7** — search inside files with page numbers, find a tab across windows, new windows, hover preview, eject and drive health, image tools
-- [ ] Next: screen-reader (UI Automation) support, a network locations section in the sidebar
+- [x] **0.8** — a live whole-PC index, network drives and locations in the sidebar, photo view
+- [ ] Next: screen-reader (UI Automation) support
 
 ## Build
 
