@@ -50,6 +50,7 @@ struct IndexData {
     std::vector<uint32_t> table;
     size_t tableUsed = 0;
     size_t deleted = 0;
+    std::vector<uint32_t> roots;    // the drive root entries (a change on D: mustn't look through all of C: to find D:)
     size_t Live() const { return entries.size() - deleted; }
 };
 
@@ -97,9 +98,13 @@ void BuildTable(IndexData& d) {
     d.table.assign(cap, kNone);
     d.table.shrink_to_fit();
     d.tableUsed = 0;
+    d.roots.clear();
     std::wstring tmp;
-    for (uint32_t i = 0; i < d.entries.size(); ++i)
-        if (!(d.entries[i].flags & kDeleted)) TableInsert(d, i, tmp);
+    for (uint32_t i = 0; i < d.entries.size(); ++i) {
+        if (d.entries[i].flags & kDeleted) continue;
+        TableInsert(d, i, tmp);
+        if (d.entries[i].parent == kNone) d.roots.push_back(i);
+    }
 }
 
 void TableInsert(IndexData& d, uint32_t i, std::wstring& tmp) {
@@ -250,8 +255,8 @@ public:
 
     std::vector<std::wstring> Roots() {
         std::vector<std::wstring> r;
-        for (uint32_t i = 0; i < d.entries.size(); ++i)
-            if (d.entries[i].parent == kNone && !(d.entries[i].flags & kDeleted)) r.push_back(d.names.substr(d.entries[i].nameOff, d.entries[i].nameLen));
+        for (uint32_t i : d.roots)
+            if (!(d.entries[i].flags & kDeleted)) r.push_back(d.names.substr(d.entries[i].nameOff, d.entries[i].nameLen));
         return r;
     }
 
@@ -262,7 +267,7 @@ public:
         std::wstring tmp;
         uint32_t cur = kNone;
         size_t pos = 0;
-        for (uint32_t i = 0; i < d.entries.size(); ++i) {
+        for (uint32_t i : d.roots) {
             const Entry& e = d.entries[i];
             if (e.parent != kNone || (e.flags & kDeleted)) continue;
             LowerInto(d.names.data() + e.nameOff, e.nameLen, tmp);

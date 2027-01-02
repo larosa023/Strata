@@ -237,6 +237,61 @@ if (-not $fail) {
   } catch { $fail = "$_" }
   KillStrata
 }
+# ---- 3b. a folder of 40 photos taken over three months, in the photo view
+if (-not $fail) {
+  $pf = Join-Path $env:RUNNER_TEMP 'strata-photos'
+  $pr = Join-Path $env:RUNNER_TEMP 'strata-photo-run'
+  try {
+    Remove-Item -Recurse -Force $pf, $pr -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $pf | Out-Null
+    $now = Get-Date
+    for ($i = 0; $i -lt 40; ++$i) {
+      $bmp = New-Object System.Drawing.Bitmap 600, 400
+      $g = [System.Drawing.Graphics]::FromImage($bmp)
+      $c1 = [System.Drawing.Color]::FromArgb(255, (37 * $i) % 256, (91 * $i + 60) % 256, (53 * $i + 120) % 256)
+      $br = New-Object System.Drawing.Drawing2D.LinearGradientBrush (New-Object System.Drawing.Point 0, 0), (New-Object System.Drawing.Point 600, 400), $c1, ([System.Drawing.Color]::FromArgb(255, 20, 24, 40))
+      $g.FillRectangle($br, 0, 0, 600, 400)
+      $g.FillEllipse([System.Drawing.Brushes]::White, 420, 60, 70, 70)
+      $g.Dispose()
+      $f = Join-Path $pf ('IMG_{0:D4}.jpg' -f (1000 + $i))
+      $bmp.Save($f, [System.Drawing.Imaging.ImageFormat]::Jpeg); $bmp.Dispose()
+      (Get-Item $f).LastWriteTime = $now.AddDays(-[int]($i * 2.2))
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $pf 'Edited') | Out-Null
+    Set-Content -Path (Join-Path $pf 'notes.txt') -Value 'shot list'
+    New-Item -ItemType Directory -Force -Path (Join-Path $pr 'data') | Out-Null
+    Copy-Item $Exe (Join-Path $pr 'Strata.exe')
+    New-Item -ItemType File -Path (Join-Path $pr 'portable') | Out-Null
+    $cfg = @{ tourDone = $true; autoCheck = $false; autoInstall = $false; restoreSession = $false; startPage = 'folder'; startFolder = $pf } | ConvertTo-Json
+    Set-Content -Path (Join-Path $pr 'data\config.json') -Value $cfg -Encoding utf8
+    $pproc = Start-Process -FilePath (Join-Path $pr 'Strata.exe') -WorkingDirectory $pr -PassThru
+    $w = $null; $deadline = (Get-Date).AddSeconds(45)
+    while (-not $w -and (Get-Date) -lt $deadline) {
+      Start-Sleep -Milliseconds 300
+      $pproc.Refresh(); if ($pproc.HasExited) { throw "Strata exited on the photo folder (exit code $($pproc.ExitCode))" }
+      $w = [Win]::Visible([uint32]$pproc.Id) | Where-Object { $_.Cls -eq 'StrataMain' -and $_.Wd -ge 400 } | Select-Object -First 1
+    }
+    if (-not $w) { throw 'no Strata window appeared on the photo folder' }
+    [Win]::ShowWindow($w.H, 3) | Out-Null
+    Start-Sleep -Seconds 2
+    [Win]::SetForegroundWindow($w.H) | Out-Null; Start-Sleep -Milliseconds 400
+    if ([Win]::GetForegroundWindow() -eq $w.H) {
+      [Win]::Keys(0x11, 0x10, 0x49); Start-Sleep -Seconds 5                  # Ctrl+Shift+I, then let the thumbnails and dates come in
+      [Win]::Keys(0x27); Start-Sleep -Milliseconds 300; [Win]::Keys(0x27); Start-Sleep -Milliseconds 800
+      $pproc.Refresh(); if ($pproc.HasExited) { throw "Strata closed (crashed) in the photo view (exit code $($pproc.ExitCode))" }
+      if (-not [Win]::Answers($w.H, 8000)) { throw 'Strata stopped responding in the photo view' }
+      [void](WindowShot $w.H 'feature-photo-folder.png')
+      KillStrata
+      $plog = Join-Path $pr 'data\strata.log'
+      $pv = Select-String -Path $plog -Pattern 'Photo view on: (\d+) items, (\d+) photos and videos, (\d+) groups' | Select-Object -Last 1
+      Write-Host "Photo folder: $pv"
+      if (-not $pv -or [int]$pv.Matches[0].Groups[2].Value -ne 40 -or [int]$pv.Matches[0].Groups[3].Value -lt 3) { throw "the photo view didn't show the 40 test photos in month groups ($pv)" }
+      if (Select-String -Path $plog -Pattern 'CRASH' -Quiet) { throw 'strata.log reports a crash in the photo view' }
+    } else { Write-Host '::warning::Strata did not get the keyboard for the photo folder run.' }
+  } catch { $fail = "$_" }
+  KillStrata
+}
+
 # ---- 4. network drives and locations in the sidebar
 if (-not $fail) {
   $nas = Join-Path $env:RUNNER_TEMP 'strata-nas'
@@ -306,6 +361,25 @@ if (-not $fail) {
     Remove-SmbShare -Name 'strata-nas' -Force -ErrorAction SilentlyContinue
     Remove-Item -Path 'HKCU:\Network\T' -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path $lnk -Force -ErrorAction SilentlyContinue
+  }
+}
+# when run by hand, a few screenshots go into the log too (small JPGs, base64, lines starting "B64|")
+if ($env:STRATA_PRINT_SHOTS -eq 'true') {
+  foreach ($n in 'feature-photo-folder.png', 'feature-photo-view.png', 'feature-network.png') {
+    $f = Join-Path $Out $n
+    if (-not (Test-Path $f)) { continue }
+    $img = [System.Drawing.Image]::FromFile((Resolve-Path $f).Path)
+    $k = [Math]::Min(1.0, 1280.0 / $img.Width)
+    $sm = New-Object System.Drawing.Bitmap ([int]($img.Width * $k)), ([int]($img.Height * $k))
+    $gg = [System.Drawing.Graphics]::FromImage($sm); $gg.InterpolationMode = 'HighQualityBicubic'; $gg.DrawImage($img, 0, 0, $sm.Width, $sm.Height); $gg.Dispose(); $img.Dispose()
+    $ms = New-Object System.IO.MemoryStream
+    $enc = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
+    $ep = New-Object System.Drawing.Imaging.EncoderParameters 1
+    $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality), 80L
+    $sm.Save($ms, $enc, $ep); $sm.Dispose()
+    $b = [Convert]::ToBase64String($ms.ToArray())
+    for ($i = 0; $i -lt $b.Length; $i += 3000) { Write-Host ("B64|{0}|{1}" -f $n, $b.Substring($i, [Math]::Min(3000, $b.Length - $i))) }
+    Write-Host ("B64END|{0}" -f $n)
   }
 }
 if ($fail) { Write-Host "::error::Feature check failed: $fail"; exit 1 }

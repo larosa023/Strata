@@ -119,6 +119,8 @@ jobs:
       - name: Check the features on Windows
         if: "!(github.event_name == 'workflow_dispatch' && inputs.force_fail)"
         shell: pwsh
+        env:
+          STRATA_PRINT_SHOTS: ${{ github.event_name == 'workflow_dispatch' }}
         run: ./scripts/feature-check.ps1 -Exe dist/Strata.exe -Fixtures tests/fixtures -Out feature-check
 
       - name: Save launch check screenshots
