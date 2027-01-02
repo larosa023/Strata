@@ -136,6 +136,7 @@ static const StrField kStrs[] = {
 static const FloatField kFloats[] = {
     {L"opacity", &Config::opacity, 0.4f, 1.0f}, {L"cornerRadius", &Config::cornerRadius, 0, 16}, {L"fontSize", &Config::fontSize, 11, 16},
     {L"paneRatio", &Config::paneRatio, 0.2f, 0.8f}, {L"sidebarWidth", &Config::sidebarWidth, 150, 480},
+    {L"photoSize", &Config::photoSize, 72, 360},
     {L"previewWidth", &Config::previewWidth, 220, 700},
 };
 

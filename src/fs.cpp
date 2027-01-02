@@ -3,6 +3,9 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <winnetwk.h>
+#include <condition_variable>
+#include <set>
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -237,17 +240,97 @@ std::wstring DriveDisplayName(const DriveInfo& d) {
     return label + L" (" + letter + L")";
 }
 
+// ---- network drives and shares: looked at on their own threads with a time limit, so a NAS that's
+// turned off never holds up the drive list, This PC or the sidebar (Windows can wait ~20 s for one)
+namespace {
+struct ProbeResult { int state = 0; uint64_t total = 0, freeBytes = 0; std::wstring label; DWORD at = 0; };
+struct ProbeSlot { bool running = false; ProbeResult last; };
+std::mutex g_probeLock;
+std::condition_variable g_probeCv;
+std::map<std::wstring, ProbeSlot> g_probes;   // lowercase root
+}  // namespace
+
+// Starts a look at each root that isn't already being looked at, then waits up to `waitMs` for all of
+// them. A root that doesn't answer in time counts as offline; its look carries on and the next call
+// uses whatever it found.
+static std::vector<ProbeResult> NetProbe(const std::vector<std::wstring>& roots, DWORD waitMs) {
+    std::vector<std::wstring> keys;
+    {
+        std::lock_guard<std::mutex> l(g_probeLock);
+        for (auto& r : roots) {
+            std::wstring k = ToLower(r);
+            keys.push_back(k);
+            ProbeSlot& s = g_probes[k];
+            if (s.running) continue;
+            s.running = true;
+            std::thread([k, r] {
+                UINT oldMode = SetErrorMode(SEM_FAILCRITICALERRORS);
+                ProbeResult res;
+                std::wstring root = r;
+                if (root.back() != L'\\') root += L'\\';
+                ULARGE_INTEGER freeToCaller{}, total{}, totalFree{};
+                if (GetDiskFreeSpaceExW(root.c_str(), &freeToCaller, &total, &totalFree)) {
+                    res.state = 1;
+                    res.total = total.QuadPart;
+                    res.freeBytes = totalFree.QuadPart;
+                    wchar_t label[MAX_PATH + 1] = {};
+                    if (GetVolumeInformationW(root.c_str(), label, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0)) res.label = label;
+                } else {
+                    res.state = 2;
+                }
+                SetErrorMode(oldMode);
+                res.at = GetTickCount();
+                std::lock_guard<std::mutex> l(g_probeLock);
+                ProbeSlot& s = g_probes[k];
+                s.running = false;
+                s.last = res;
+                g_probeCv.notify_all();
+            }).detach();
+        }
+    }
+    std::unique_lock<std::mutex> l(g_probeLock);
+    auto allDone = [&] { for (auto& k : keys) if (g_probes[k].running) return false; return true; };
+    g_probeCv.wait_for(l, std::chrono::milliseconds(waitMs), allDone);
+    std::vector<ProbeResult> out;
+    for (auto& k : keys) {
+        ProbeSlot& s = g_probes[k];
+        ProbeResult r = s.last;
+        if (s.running && (r.state == 0 || GetTickCount() - r.at > 5 * 60 * 1000)) r.state = 2;   // still waiting: offline for now
+        if (r.state == 0) r.state = 2;
+        out.push_back(r);
+    }
+    return out;
+}
+
+static std::wstring RemoteOf(const std::wstring& letter) {   // "Z:" -> "\\nas\media"
+    wchar_t remote[MAX_PATH] = {};
+    DWORD len = MAX_PATH;
+    DWORD r = WNetGetConnectionW(letter.c_str(), remote, &len);
+    return r == NO_ERROR || r == ERROR_CONNECTION_UNAVAIL ? std::wstring(remote) : L"";
+}
+
 static std::vector<DriveInfo> EnumDrives() {
     std::vector<DriveInfo> drives;
     wchar_t buf[512];
     DWORD n = GetLogicalDriveStringsW((DWORD)std::size(buf), buf);
     if (!n || n > std::size(buf)) return drives;
     UINT oldMode = SetErrorMode(SEM_FAILCRITICALERRORS);   // no "insert a disk" dialogs
+    std::vector<std::wstring> remote;
     for (wchar_t* p = buf; *p; p += wcslen(p) + 1) {
         DriveInfo d;
         d.root = p;
         d.type = GetDriveTypeW(p);
         if (d.type == DRIVE_NO_ROOT_DIR) continue;
+        if (d.type == DRIVE_REMOTE) {
+            remote.push_back(d.root);   // looked at below, all at once and with a time limit
+            std::wstring r = RemoteOf(d.root.substr(0, 2));
+            size_t s = r.find_last_of(L'\\');
+            d.label = s == std::wstring::npos ? r : r.substr(s + 1);
+            SHFILEINFOW sfi{};
+            if (SHGetFileInfoW(p, FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES)) d.icon = sfi.iIcon;
+            drives.push_back(d);
+            continue;
+        }
         ULARGE_INTEGER freeToCaller{}, total{}, totalFree{};
         if (GetDiskFreeSpaceExW(p, &freeToCaller, &total, &totalFree)) {
             d.ready = true;
@@ -256,22 +339,166 @@ static std::vector<DriveInfo> EnumDrives() {
             wchar_t label[MAX_PATH + 1] = {};
             if (GetVolumeInformationW(p, label, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0)) d.label = label;
         }
-        if (d.type == DRIVE_REMOTE && d.label.empty()) {
-            wchar_t remote[MAX_PATH] = {};
-            DWORD len = MAX_PATH;
-            std::wstring local = d.root.substr(0, 2);
-            if (WNetGetConnectionW(local.c_str(), remote, &len) == NO_ERROR) {
-                std::wstring r = remote;
-                size_t s = r.find_last_of(L'\\');
-                d.label = s == std::wstring::npos ? r : r.substr(s + 1);
-            }
-        }
         SHFILEINFOW sfi{};
         if (SHGetFileInfoW(p, 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX)) d.icon = sfi.iIcon;
         drives.push_back(d);
     }
     SetErrorMode(oldMode);
+    if (!remote.empty()) {
+        auto res = NetProbe(remote, 1500);
+        size_t k = 0;
+        for (auto& d : drives) {
+            if (d.type != DRIVE_REMOTE) continue;
+            const ProbeResult& r = res[k++];
+            d.ready = r.state == 1;
+            d.total = r.total;
+            d.freeBytes = r.freeBytes;
+            if (d.ready && !r.label.empty() && d.label.empty()) d.label = r.label;
+        }
+    }
     return drives;
+}
+
+// Mapped drives (connected or not) and the network locations added in Explorer
+static std::vector<NetPlace> EnumNetPlaces() {
+    std::vector<NetPlace> out;
+    std::set<std::wstring> seen;
+    auto shareName = [](const std::wstring& unc) {   // "\\nas\media" -> "media on nas"
+        std::wstring s = unc;
+        while (!s.empty() && s.back() == L'\\') s.pop_back();
+        size_t a = s.find_first_not_of(L'\\'), b = s.find(L'\\', a == std::wstring::npos ? 0 : a);
+        if (a == std::wstring::npos || b == std::wstring::npos) return s;
+        std::wstring server = s.substr(a, b - a), share = s.substr(b + 1);
+        size_t last = share.find_last_of(L'\\');
+        if (last != std::wstring::npos) share = share.substr(last + 1);
+        return share + L" on " + server;
+    };
+    // connected mapped drives
+    wchar_t buf[512];
+    DWORD n = GetLogicalDriveStringsW((DWORD)std::size(buf), buf);
+    for (wchar_t* p = buf; n && n <= std::size(buf) && *p; p += wcslen(p) + 1) {
+        if (GetDriveTypeW(p) != DRIVE_REMOTE) continue;
+        NetPlace np;
+        np.path = p;
+        np.drive = true;
+        np.remote = RemoteOf(np.path.substr(0, 2));
+        np.name = (np.remote.empty() ? std::wstring(L"Network drive") : shareName(np.remote)) + L" (" + np.path.substr(0, 2) + L")";
+        seen.insert(ToLower(np.path.substr(0, 2)));
+        if (!np.remote.empty()) seen.insert(ToLower(np.remote));
+        out.push_back(np);
+    }
+    // remembered mapped drives that aren't connected right now (Explorer shows them with a red X)
+    HANDLE en = nullptr;
+    if (WNetOpenEnumW(RESOURCE_REMEMBERED, RESOURCETYPE_DISK, 0, nullptr, &en) == NO_ERROR) {
+        std::vector<BYTE> rb(16384);
+        for (;;) {
+            DWORD count = (DWORD)-1, size = (DWORD)rb.size();
+            DWORD r = WNetEnumResourceW(en, &count, rb.data(), &size);
+            if (r == ERROR_MORE_DATA) { rb.resize(size + 1024); continue; }
+            if (r != NO_ERROR) break;
+            auto* nr = reinterpret_cast<NETRESOURCEW*>(rb.data());
+            for (DWORD i = 0; i < count; ++i) {
+                if (!nr[i].lpLocalName || !nr[i].lpRemoteName) continue;
+                std::wstring letter = nr[i].lpLocalName;
+                if (letter.size() != 2 || seen.count(ToLower(letter))) continue;
+                NetPlace np;
+                np.path = letter + L"\\";
+                np.drive = true;
+                np.disconnected = true;
+                np.remote = nr[i].lpRemoteName;
+                np.name = shareName(np.remote) + L" (" + letter + L")";
+                seen.insert(ToLower(letter));
+                seen.insert(ToLower(np.remote));
+                out.push_back(np);
+            }
+        }
+        WNetCloseEnum(en);
+    }
+    // network locations ("Add a network location" in Explorer): shortcuts in Network Shortcuts
+    wchar_t* appdata = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_NetHood, 0, nullptr, &appdata)) && appdata) {
+        std::wstring dir = appdata;
+        CoTaskMemFree(appdata);
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileExW(PathJoin(dir, L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+                std::wstring item = PathJoin(dir, fd.cFileName), lnk, display = fd.cFileName;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) lnk = PathJoin(item, L"target.lnk");
+                else if (ToLower(display).size() > 4 && ToLower(display).substr(display.size() - 4) == L".lnk") { lnk = item; display = display.substr(0, display.size() - 4); }
+                if (lnk.empty() || GetFileAttributesW(lnk.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+                IShellLinkW* sl = nullptr;
+                std::wstring target;
+                if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sl)))) {
+                    IPersistFile* pf = nullptr;
+                    if (SUCCEEDED(sl->QueryInterface(IID_PPV_ARGS(&pf)))) {
+                        if (SUCCEEDED(pf->Load(lnk.c_str(), STGM_READ))) {
+                            wchar_t t[MAX_PATH * 2] = {};
+                            if (SUCCEEDED(sl->GetPath(t, (int)std::size(t), nullptr, SLGP_RAWPATH)) && t[0]) target = t;
+                            if (target.empty()) {
+                                PIDLIST_ABSOLUTE pidl = nullptr;
+                                if (SUCCEEDED(sl->GetIDList(&pidl)) && pidl) {
+                                    if (SHGetPathFromIDListW(pidl, t)) target = t;
+                                    CoTaskMemFree(pidl);
+                                }
+                            }
+                        }
+                        pf->Release();
+                    }
+                    sl->Release();
+                }
+                if (target.size() < 3 || target[0] != L'\\' || target[1] != L'\\' || seen.count(ToLower(target))) continue;   // shares only (no FTP or web)
+                NetPlace np;
+                np.path = target;
+                np.remote = target;
+                np.name = display;
+                seen.insert(ToLower(target));
+                out.push_back(np);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    // is each one there right now?
+    std::vector<std::wstring> roots;
+    for (auto& np : out) if (!np.disconnected) roots.push_back(np.path);
+    auto res = NetProbe(roots, 3000);
+    size_t k = 0;
+    for (auto& np : out) {
+        if (np.disconnected) { np.state = 2; continue; }
+        const ProbeResult& r = res[k++];
+        np.state = r.state;
+        np.total = r.total;
+        np.freeBytes = r.freeBytes;
+    }
+    return out;
+}
+
+void ListNetworkAsync(HWND notify) {
+    static std::atomic<bool> busy{false};
+    if (busy.exchange(true)) return;   // one look at a time
+    std::thread([notify] {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        auto* places = new std::vector<NetPlace>(EnumNetPlaces());
+        busy = false;
+        if (!PostMessageW(notify, WM_STRATA_NETWORK, 0, (LPARAM)places)) delete places;
+        CoUninitialize();
+    }).detach();
+}
+
+void NetReconnectAsync(HWND notify, const std::wstring& letter, const std::wstring& remote) {
+    std::thread([notify, letter, remote] {
+        NETRESOURCEW nr{};
+        nr.dwType = RESOURCETYPE_DISK;
+        std::wstring local = letter.substr(0, 2), rem = remote;
+        nr.lpLocalName = &local[0];
+        nr.lpRemoteName = &rem[0];
+        // the saved connection, with the saved user name; Windows asks for a password itself if it needs one
+        DWORD r = WNetAddConnection3W(notify, &nr, nullptr, nullptr, CONNECT_INTERACTIVE);
+        if (r == ERROR_ALREADY_ASSIGNED || r == ERROR_DEVICE_ALREADY_REMEMBERED) r = NO_ERROR;
+        auto* res = new NetReconnect{local + L"\\", r};
+        if (!PostMessageW(notify, WM_STRATA_NETRECONNECT, 0, (LPARAM)res)) delete res;
+    }).detach();
 }
 
 void ListDrivesAsync(HWND notify) {

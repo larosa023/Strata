@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <deque>
 #include <set>
+#include <propsys.h>
 
 template <class T> static void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
@@ -24,6 +25,85 @@ bool IsImageFile(const std::wstring& path) {
     static const std::set<std::wstring> k = {L".jpg", L".jpeg", L".png", L".gif", L".bmp", L".tif", L".tiff", L".ico", L".webp",
                                              L".heic", L".heif", L".jxr", L".wdp", L".dds", L".avif", L".jfif"};
     return k.count(ExtOf(path)) != 0;
+}
+
+bool IsVideoFile(const std::wstring& path) {
+    static const std::set<std::wstring> k = {L".mp4", L".mov", L".m4v", L".avi", L".mkv", L".wmv", L".webm", L".mts", L".m2ts", L".3gp"};
+    return k.count(ExtOf(path)) != 0;
+}
+
+// ---------------------------------------------------------------- photo view: when each picture was taken
+// One reader at a time; a newer request replaces an older one. Results come back in batches so the
+// photo view can fill in its month groups while the rest is still being read.
+static std::mutex g_pdLock;
+static std::condition_variable g_pdCv;
+static std::deque<std::wstring> g_pdQueue;
+static std::set<std::wstring> g_pdQueued;   // lowercase
+static bool g_pdStarted = false;
+static HWND g_pdNotify = nullptr;
+
+static const PROPERTYKEY kPhotoDateTaken = {{0x14B81DA1, 0x0135, 0x4D31, {0x96, 0xD9, 0x6C, 0xBF, 0xC9, 0x67, 0x1A, 0x99}}, 36867};
+static const PROPERTYKEY kMediaDateEncoded = {{0x2E4B640D, 0x5019, 0x46D8, {0x88, 0x81, 0x55, 0x41, 0x4C, 0xC5, 0xCA, 0xA0}}, 100};
+
+static uint64_t DateTaken(const std::wstring& path) {
+    IPropertyStore* ps = nullptr;
+    if (FAILED(SHGetPropertyStoreFromParsingName(path.c_str(), nullptr, GPS_DEFAULT, IID_PPV_ARGS(&ps)))) return 0;
+    uint64_t out = 0;
+    for (const PROPERTYKEY* key : {&kPhotoDateTaken, &kMediaDateEncoded}) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        if (SUCCEEDED(ps->GetValue(*key, &v)) && v.vt == VT_FILETIME) out = ((uint64_t)v.filetime.dwHighDateTime << 32) | v.filetime.dwLowDateTime;
+        PropVariantClear(&v);
+        if (out) break;
+    }
+    ps->Release();
+    return out;
+}
+
+static void PhotoDateWorker() {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    PhotoDates* batch = nullptr;
+    DWORD batchAt = 0;
+    auto flush = [&](bool last) {
+        if (!batch) return;
+        batch->done = last;
+        if (!PostMessageW(g_pdNotify, WM_STRATA_PHOTODATES, 0, (LPARAM)batch)) delete batch;
+        batch = nullptr;
+    };
+    for (;;) {
+        std::wstring path;
+        {
+            std::unique_lock<std::mutex> l(g_pdLock);
+            if (g_pdQueue.empty()) {
+                l.unlock();
+                flush(true);
+                l.lock();
+                g_pdCv.wait(l, [] { return !g_pdQueue.empty(); });
+            }
+            path = g_pdQueue.front();
+            g_pdQueue.pop_front();
+            g_pdQueued.erase(ToLower(path));
+        }
+        if (!batch) { batch = new PhotoDates; batchAt = GetTickCount(); }
+        batch->dates.push_back({path, DateTaken(path)});
+        if (batch->dates.size() >= 400 || GetTickCount() - batchAt > 700) flush(false);
+    }
+}
+
+void PhotoDatesRequest(HWND notify, const std::vector<std::wstring>& paths) {
+    std::lock_guard<std::mutex> l(g_pdLock);
+    g_pdNotify = notify;
+    if (!g_pdStarted) { g_pdStarted = true; std::thread(PhotoDateWorker).detach(); }
+    // the folder on screen now comes first: anything still queued from an older folder waits behind it
+    std::deque<std::wstring> fresh;
+    for (auto& p : paths) {
+        std::wstring k = ToLower(p);
+        if (g_pdQueued.insert(k).second) fresh.push_back(p);
+    }
+    for (auto it = fresh.rbegin(); it != fresh.rend(); ++it) g_pdQueue.push_front(*it);
+    while (g_pdQueue.size() > 20000) { g_pdQueued.erase(ToLower(g_pdQueue.back())); g_pdQueue.pop_back(); }
+    g_pdCv.notify_one();
 }
 
 bool IsTextFile(const std::wstring& path) {

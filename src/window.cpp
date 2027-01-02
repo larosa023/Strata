@@ -29,6 +29,7 @@
 #include "actions.h"
 #include <mmsystem.h>
 #include <unordered_map>
+#include <climits>
 #include <list>
 #include <uxtheme.h>
 #include <windowsx.h>
@@ -51,7 +52,7 @@ namespace {  // file-local type (keeps it from clashing with same-named types in
 struct ColGeom { int col; float left, right; };
 }  // namespace
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
-enum ViewMode { ViewList = 0, ViewGrid = 1, ViewSpace = 2 };
+enum ViewMode { ViewList = 0, ViewGrid = 1, ViewSpace = 2, ViewPhotos = 3 };
 }  // namespace
 
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
@@ -117,6 +118,13 @@ struct Pane {
     float rowRight = 1e9f;
     int gridCols = 1;
     float tileW = 120, tileH = 140;
+    // photo view: rows of square tiles under month headings (the view is in date-taken order, newest first)
+    struct PhotoRow { int first = 0, count = 0; bool header = false; std::wstring label; float y = 0, h = 0; };
+    std::vector<PhotoRow> photoRows;
+    std::vector<int> photoRowOf;             // view position -> its row
+    std::vector<uint64_t> photoDate;         // per item: when it was taken (or last changed), FILETIME
+    uint64_t photoKey = 0;                   // what the rows were laid out for
+    float photoH = 0;                        // height of all rows
 };
 }  // namespace
 
@@ -145,7 +153,7 @@ enum ZoneKind {
     ZList, ZScrollbar, ZPaneSplitter, ZPreviewSplitter, ZViewSwitch, ZUpdatePill, ZQueueStatus, ZQueueJobPause, ZQueueJobCancel,
     ZQueueClear, ZQueueClose, ZPreviewButton, ZSideTag, ZSideSaved, ZSideRecent, ZSideSection, ZPreviewToggle,
     ZCmd, ZSideEject, ZStack, ZFocusChip, ZFocusClear, ZJumpItem, ZQlPrev, ZQlNext, ZQlClose, ZQlOpen, ZOverlay, ZToast, ZToastAction, ZToastClose,
-    ZPaneSplitterH, ZPaneCaption, ZPaneClose, ZPalItem, ZTourNext, ZTourBack, ZTourSkip
+    ZPaneSplitterH, ZPaneCaption, ZPaneClose, ZPalItem, ZTourNext, ZTourBack, ZTourSkip, ZSideNet, ZPhotoSize
 };
 }  // namespace
 namespace {  // file-local type (keeps it from clashing with same-named types in other files)
@@ -168,6 +176,10 @@ static int g_nextTabId = 1;
 static uint64_t g_nextGen = 1;
 static std::vector<SessionTab> g_closedTabs;
 static std::vector<DriveInfo> g_drives;
+static std::vector<NetPlace> g_net;        // network drives and locations (sidebar)
+static std::set<std::wstring> g_netConnecting;   // mapped drives being connected again
+static std::map<std::wstring, bool> g_netOpenInNewTab;
+static void OpenNetPlace(int idx, bool newTab);
 static std::map<std::wstring, std::wstring> g_driveNames;   // "C:\" -> "Local Disk (C:)"
 
 static std::vector<Zone> g_zones;
@@ -577,6 +589,8 @@ static void DustStart(Pane& t, const std::vector<std::wstring>& paths);
 static void DustCancel(const std::vector<std::wstring>& paths);
 static void ToggleDual();
 static void ToggleGrid();
+static void TogglePhotos();
+static void PhotoZoom(int dir);
 static void QuickPreview();
 static void UpdatePillClicked();
 static void PreviewButton(int idx);
@@ -779,9 +793,34 @@ static void BuildView(Pane& t) {
     }
     t.maxSize = maxSize;
     bool space = t.viewMode == ViewSpace;
+    // photo view: newest first by when each was taken (the file's own date, else when it last changed)
+    bool photos = t.viewMode == ViewPhotos && !thisPC && !t.dupes;
+    if (photos) {
+        t.photoDate.assign(items.size(), 0);
+        std::vector<std::wstring> ask;
+        for (int i : t.view) {
+            const Item& it = items[i];
+            uint64_t d = ((uint64_t)it.modified.dwHighDateTime << 32) | it.modified.dwLowDateTime;
+            if (IsPhotoItem(it)) {
+                std::wstring full = ItemPath(t, it), key = ToLower(full);
+                auto f = g_photoDates.find(key);
+                if (f != g_photoDates.end()) { if (f->second) d = f->second; }
+                else if (t.archive.empty() && g_photoAsked.insert(key).second) ask.push_back(full);
+            }
+            t.photoDate[i] = d;
+        }
+        if (!ask.empty()) PhotoDatesRequest(g_hwnd, ask);
+    }
+    t.photoKey = 0;
     std::stable_sort(t.view.begin(), t.view.end(), [&](int ia, int ib) {
         const Item& a = items[ia];
         const Item& b = items[ib];
+        if (photos) {
+            int ra = PhotoRank(a), rb = PhotoRank(b);
+            if (ra != rb) return ra < rb;
+            if (ra == 1 && t.photoDate[ia] != t.photoDate[ib]) return t.photoDate[ia] > t.photoDate[ib];
+            return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+        }
         if (t.dupes) {   // duplicate sets stay together (biggest savings first), newest copy first inside each
             if (a.group != b.group) return a.group < b.group;
             int c = CompareFileTime(&a.modified, &b.modified);
@@ -816,7 +855,7 @@ static void BuildView(Pane& t) {
     t.stackCount.assign(t.items.size(), 0);
     t.stackMembers.clear();
     t.stackKeys.clear();
-    if (g_config.stackVersions && !thisPC && !space && !search && t.archive.empty() && !t.comparing) {
+    if (g_config.stackVersions && !thisPC && !space && !photos && !search && t.archive.empty() && !t.comparing) {
         std::unordered_map<std::wstring, std::vector<int>> groups;
         std::vector<VersionKey> keys(items.size());
         for (int i : t.view) {
@@ -884,14 +923,107 @@ static void RefreshSizeBars(Pane& t) {
 
 static float ListViewH(const Pane& t) { return std::max(0.0f, t.rcList.bottom - t.rcList.top); }
 static float ListViewH() { return ListViewH(T()); }
+
+// ---- photo view layout
+static std::unordered_map<std::wstring, uint64_t> g_photoDates;   // lowercase path -> when it was taken (0 = the file doesn't say)
+static std::set<std::wstring> g_photoAsked;                       // asked for and not back yet
+static uint64_t g_photoGen = 1;                                   // bumped when dates arrive (layouts redo their groups)
+static bool IsPhotoItem(const Item& it) { return !it.isDir() && (IsImageFile(it.name) || IsVideoFile(it.name)); }
+static int PhotoRank(const Item& it) { return it.isDir() ? 0 : IsPhotoItem(it) ? 1 : 2; }   // folders, photos and videos, other files
+static float PhotoGap() { return 4; }
+static float PhotoTileWant() { return std::clamp(g_config.photoSize, 72.0f, 360.0f); }
+static std::wstring MonthLabel(uint64_t ft) {
+    FILETIME f{(DWORD)(ft & 0xFFFFFFFF), (DWORD)(ft >> 32)}, lf;
+    SYSTEMTIME st{};
+    FileTimeToLocalFileTime(&f, &lf);
+    FileTimeToSystemTime(&lf, &st);
+    wchar_t b[64] = L"";
+    if (!GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"MMMM yyyy", b, 64, nullptr)) return L"";
+    return b;
+}
+static int MonthKey(uint64_t ft) {
+    FILETIME f{(DWORD)(ft & 0xFFFFFFFF), (DWORD)(ft >> 32)}, lf;
+    SYSTEMTIME st{};
+    FileTimeToLocalFileTime(&f, &lf);
+    FileTimeToSystemTime(&lf, &st);
+    return st.wYear * 100 + st.wMonth;
+}
+// Lays the photo view out for the pane's current width: a heading row for each month (and for
+// "Folders" and "Other files"), then rows of square tiles. Cheap to call: it only redoes the work
+// when the width, the tile size, the view or the dates changed.
+static void PhotoLayout(const Pane& tc) {
+    Pane& t = const_cast<Pane&>(tc);
+    float avail = std::max(100.0f, t.rcList.right - t.rcList.left - 16 - 10);
+    float gap = PhotoGap(), want = PhotoTileWant();
+    int cols = std::max(1, (int)((avail + gap) / (want + gap)));
+    float tile = std::floor((avail - (cols - 1) * gap) / cols);
+    uint64_t key = ((uint64_t)t.view.size() * 1000003ULL) ^ ((uint64_t)cols << 40) ^ ((uint64_t)tile << 20) ^ (g_photoGen * 7919ULL) ^ 1;
+    if (key == t.photoKey && t.photoRowOf.size() == t.view.size()) return;
+    t.photoKey = key;
+    t.gridCols = cols;
+    t.tileW = tile + gap;
+    t.tileH = tile + gap;
+    t.photoRows.clear();
+    t.photoRowOf.assign(t.view.size(), 0);
+    float y = 4;
+    int groupRow = -1, groupKey = INT_MIN;
+    for (int v = 0; v < (int)t.view.size(); ++v) {
+        int idx = t.view[v];
+        const Item& it = t.items[idx];
+        int rank = PhotoRank(it);
+        uint64_t d = idx < (int)t.photoDate.size() ? t.photoDate[idx] : 0;
+        int gk = rank == 1 ? MonthKey(d) : rank == 0 ? -1 : INT_MAX;
+        if (gk != groupKey) {
+            groupKey = gk;
+            Pane::PhotoRow h;
+            h.header = true;
+            h.first = v;
+            h.label = rank == 0 ? L"Folders" : rank == 2 ? L"Other files" : MonthLabel(d);
+            h.y = y;
+            h.h = 38;
+            y += h.h;
+            t.photoRows.push_back(h);
+            groupRow = (int)t.photoRows.size() - 1;
+        }
+        Pane::PhotoRow& last = t.photoRows.back();
+        if (last.header || last.count >= cols) {
+            Pane::PhotoRow r;
+            r.first = v;
+            r.y = y;
+            r.h = tile + gap;
+            y += r.h;
+            t.photoRows.push_back(r);
+        }
+        ++t.photoRows.back().count;
+        ++t.photoRows[groupRow].count;   // a heading's count is how many items its group has
+        t.photoRowOf[v] = (int)t.photoRows.size() - 1;
+    }
+    t.photoH = y + 8;
+}
+// The row at content height yy, or -1
+static int PhotoRowAt(const Pane& t, float yy) {
+    const auto& rows = t.photoRows;
+    int lo = 0, hi = (int)rows.size() - 1, found = -1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (rows[mid].y <= yy) { found = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    if (found >= 0 && yy < rows[found].y + rows[found].h) return found;
+    return -1;
+}
+
 // grid view lays items out in rows of tiles
-static float ItemRowH(const Pane& t) { return t.viewMode == ViewGrid ? t.tileH : RowH(); }
+static float ItemRowH(const Pane& t) { return t.viewMode == ViewGrid || t.viewMode == ViewPhotos ? t.tileH : RowH(); }
 static int RowsOf(const Pane& t) {
     if (t.viewMode != ViewGrid) return (int)t.view.size();
     int c = std::max(1, t.gridCols);
     return ((int)t.view.size() + c - 1) / c;
 }
-static float ContentH(const Pane& t) { return t.viewMode == ViewSpace ? 0.0f : RowsOf(t) * ItemRowH(t) + 8; }
+static float ContentH(const Pane& t) {
+    if (t.viewMode == ViewSpace) return 0.0f;
+    if (t.viewMode == ViewPhotos) { PhotoLayout(t); return t.photoH; }
+    return RowsOf(t) * ItemRowH(t) + 8;
+}
 static float MaxScroll(const Pane& t) { return std::max(0.0f, ContentH(t) - ListViewH(t)); }
 
 static void ClampScroll(Pane& t) {
@@ -903,6 +1035,14 @@ static void ClampScroll(Pane& t) {
 static void EnsureVisible(Pane& t, int v) {
     if (v < 0 || t.viewMode == ViewSpace) return;
     float rh = ItemRowH(t), y = (t.viewMode == ViewGrid ? v / std::max(1, t.gridCols) : v) * rh, h = ListViewH(t);
+    if (t.viewMode == ViewPhotos) {
+        PhotoLayout(t);
+        if (v >= (int)t.photoRowOf.size()) return;
+        int r = t.photoRowOf[v];
+        y = t.photoRows[r].y;
+        rh = t.photoRows[r].h;
+        if (r > 0 && t.photoRows[r - 1].header) { y = t.photoRows[r - 1].y; rh += t.photoRows[r - 1].h; }   // show its heading too
+    }
     if (y < t.scrollTarget) t.scrollTarget = y;
     else if (y + rh > t.scrollTarget + h) t.scrollTarget = y + rh - h + 4;
     ClampScroll(t);
@@ -2487,13 +2627,13 @@ static void PaintToolbar() {
     // view switch: dual pane / single pane / grid
     if (g_config.showViewSwitch) {
         float w = 30;
-        D2D1_RECT_F seg = R(right - 4 * w - 4, cy - 15, right, cy + 15);
+        D2D1_RECT_F seg = R(right - 5 * w - 4, cy - 15, right, cy + 15);
         g_cv.FillRound(seg, 7, g_theme.surface);
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             D2D1_RECT_F r = R(seg.left + 2 + i * w, seg.top + 2, seg.left + 2 + (i + 1) * w, seg.bottom - 2);
             AddZone(ZViewSwitch, i, r);
             bool on = (i == 0 && DualMode() && t.viewMode == ViewList) || (i == 1 && !DualMode() && t.viewMode == ViewList) ||
-                      (i == 2 && t.viewMode == ViewGrid) || (i == 3 && t.viewMode == ViewSpace);
+                      (i == 2 && t.viewMode == ViewGrid) || (i == 3 && t.viewMode == ViewSpace) || (i == 4 && t.viewMode == ViewPhotos);
             if (on) g_cv.FillRound(r, 5, Alpha(g_theme.accent, 0.22f));
             else if (Hot(ZViewSwitch, i)) g_cv.FillRound(r, 5, g_theme.hover);
             D2D1_COLOR_F c = on ? g_theme.accent : g_theme.subtext;
@@ -2507,6 +2647,27 @@ static void PaintToolbar() {
             } else if (i == 2) {
                 for (int a = 0; a < 2; ++a)
                     for (int b = 0; b < 2; ++b) g_cv.StrokeRound(R(cx - 7 + a * 8, ccy - 7 + b * 8, cx - 1 + a * 8, ccy - 1 + b * 8), 1.2f, c, 1.2f);
+            } else if (i == 4) {
+                // photos: a picture with a mountain and the sun
+                g_cv.StrokeRound(R(cx - 8, ccy - 6, cx + 8, ccy + 6), 1.5f, c, 1.2f);
+                ID2D1PathGeometry* mt = nullptr;
+                if (SUCCEEDED(d2d->CreatePathGeometry(&mt))) {
+                    ID2D1GeometrySink* sk = nullptr;
+                    if (SUCCEEDED(mt->Open(&sk))) {
+                        sk->BeginFigure(D2D1::Point2F(cx - 6.5f, ccy + 4.5f), D2D1_FIGURE_BEGIN_FILLED);
+                        sk->AddLine(D2D1::Point2F(cx - 2, ccy - 1));
+                        sk->AddLine(D2D1::Point2F(cx + 1, ccy + 2));
+                        sk->AddLine(D2D1::Point2F(cx + 3, ccy));
+                        sk->AddLine(D2D1::Point2F(cx + 6.5f, ccy + 4.5f));
+                        sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        sk->Close();
+                        sk->Release();
+                        g_cv.br->SetColor(c);
+                        g_rt->FillGeometry(mt, g_cv.br);
+                    }
+                    mt->Release();
+                }
+                g_cv.Circle(cx + 3.5f, ccy - 3, 1.5f, c);
             } else {
                 // treemap: one big block and a few smaller ones
                 g_cv.FillRound(R(cx - 8, ccy - 6, cx, ccy + 6), 1.2f, Alpha(c, 0.85f));
@@ -2600,15 +2761,22 @@ static void PaintToolbar() {
 }
 
 // ============================================================ sidebar
-// Sections: 0 pinned, 1 drives, 2 tags, 3 recent, 4 saved searches. Order and collapsed state are saved in config.
-static const wchar_t* kSideId[5] = {L"pinned", L"drives", L"tags", L"recent", L"saved"};
-static const wchar_t* kSideLabel[5] = {L"PINNED", L"DRIVES", L"TAGS", L"RECENT", L"SAVED SEARCHES"};
+// Sections: 0 pinned, 1 drives, 2 tags, 3 recent, 4 saved searches, 5 network. Order and collapsed state are saved in config.
+constexpr int kSideSections = 6;
+static const wchar_t* kSideId[kSideSections] = {L"pinned", L"drives", L"tags", L"recent", L"saved", L"network"};
+static const wchar_t* kSideLabel[kSideSections] = {L"PINNED", L"DRIVES", L"TAGS", L"RECENT", L"SAVED SEARCHES", L"NETWORK"};
 static std::vector<int> SidebarOrder() {
     std::vector<int> order;
     for (auto& id : g_config.sidebarOrder)
-        for (int i = 0; i < 5; ++i)
+        for (int i = 0; i < kSideSections; ++i)
             if (id == kSideId[i] && std::find(order.begin(), order.end(), i) == order.end()) order.push_back(i);
-    for (int i : {0, 1, 2, 4, 3}) if (std::find(order.begin(), order.end(), i) == order.end()) order.push_back(i);
+    // a section new since the order was saved goes where it would be by default (network right after drives)
+    for (int i : {0, 1, 5, 2, 4, 3}) {
+        if (std::find(order.begin(), order.end(), i) != order.end()) continue;
+        auto drives = std::find(order.begin(), order.end(), 1);
+        if (i == 5 && drives != order.end()) order.insert(drives + 1, i);
+        else order.push_back(i);
+    }
     return order;
 }
 static void SetSidebarOrder(const std::vector<int>& order) {
@@ -2621,7 +2789,7 @@ static bool SideCollapsed(int i) {
     return false;
 }
 static void ToggleSidebarSection(int i) {
-    if (i < 0 || i >= 5) return;
+    if (i < 0 || i >= kSideSections) return;
     auto& v = g_config.sidebarCollapsed;
     auto it = std::find(v.begin(), v.end(), std::wstring(kSideId[i]));
     if (it != v.end()) v.erase(it); else v.push_back(kSideId[i]);
@@ -2645,7 +2813,7 @@ static int SideItemCount(ZoneKind k) {
         case ZSideDrive: return (int)g_drives.size();
         case ZSideTag: return (int)g_config.tags.size();
         case ZSideSaved: return (int)g_config.savedSearches.size();
-        case ZSideSection: return 5;
+        case ZSideSection: return kSideSections;
         default: return 0;
     }
 }
@@ -2860,6 +3028,7 @@ static void CommandClicked(int id) {
             HMENU m = CreatePopupMenu();
             AppendMenuW(m, MF_STRING | (t.viewMode == ViewList ? MF_CHECKED : 0), 1, L"Details");
             AppendMenuW(m, MF_STRING | (t.viewMode == ViewGrid ? MF_CHECKED : 0), 2, L"Large icons (grid)\tCtrl+Shift+G");
+            AppendMenuW(m, MF_STRING | (t.viewMode == ViewPhotos ? MF_CHECKED : 0), 12, L"Photos\tCtrl+Shift+I");
             AppendMenuW(m, MF_STRING | (t.viewMode == ViewSpace ? MF_CHECKED : 0), 3, L"What's using space\tCtrl+Shift+S");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             HMENU split = SplitMenu();
@@ -2882,7 +3051,9 @@ static void CommandClicked(int id) {
                 case 1:
                     if (t.viewMode == ViewSpace) ToggleSpace();
                     else if (t.viewMode == ViewGrid) ToggleGrid();
+                    else if (t.viewMode == ViewPhotos) TogglePhotos();
                     break;
+                case 12: if (t.viewMode == ViewSpace) ToggleSpace(); if (t.viewMode != ViewPhotos) TogglePhotos(); break;
                 case 2: if (t.viewMode == ViewSpace) ToggleSpace(); if (t.viewMode != ViewGrid) ToggleGrid(); break;
                 case 3: if (t.viewMode != ViewSpace) ToggleSpace(); break;
                 case 4: ToggleDual(); break;
@@ -2980,7 +3151,7 @@ static void PaintSidebar() {
     int folderIcon = FolderIconIndex();
     bool first = true;
     for (int sec : SidebarOrder()) {
-        bool shown = sec == 0 || sec == 1 || (sec == 2 && g_config.sidebarTags && !g_config.tags.empty()) ||
+        bool shown = sec == 0 || sec == 1 || (sec == 5 && !g_net.empty()) || (sec == 2 && g_config.sidebarTags && !g_config.tags.empty()) ||
                      (sec == 4 && g_config.sidebarSaved && !g_config.savedSearches.empty()) ||
                      (sec == 3 && g_config.sidebarRecent && !g_config.recentFolders.empty());
         if (!shown) { ++sectionPos; continue; }
@@ -3010,6 +3181,7 @@ static void PaintSidebar() {
         } else if (sec == 1) {
             for (int i = 0; i < (int)g_drives.size(); ++i) {
                 const DriveInfo& d = g_drives[i];
+                if (d.type == DRIVE_REMOTE && !g_net.empty()) continue;   // listed under Network
                 D2D1_RECT_F r = R(8, y, w - 8, y + 50);
                 AddZone(ZSideDrive, i, r);
                 bool cur = !t.path.empty() && t.path.size() >= 3 && _wcsnicmp(t.path.c_str(), d.root.c_str(), 3) == 0;
@@ -3064,6 +3236,33 @@ static void PaintSidebar() {
                     g_cv.Text(L"Not ready", g_fSmall, R(r.left + 38, r.top + 30, r.right - 8, r.bottom - 4), g_theme.subtext);
                 }
                 y += 52;
+            }
+        } else if (sec == 5) {
+            for (int i = 0; i < (int)g_net.size(); ++i) {
+                const NetPlace& np = g_net[i];
+                D2D1_RECT_F r = R(8, y, w - 8, y + 46);
+                AddZone(ZSideNet, i, r);
+                bool cur = !t.path.empty() && t.path.size() >= np.path.size() && _wcsnicmp(t.path.c_str(), np.path.c_str(), np.path.size()) == 0;
+                rowBg(r, cur && NormalizeFolder(t.path).size() <= NormalizeFolder(np.path).size(), Hot(ZSideNet, i));
+                // a network drive: a box with a cable under it
+                float ix = r.left + 18, iy = r.top + 15;
+                D2D1_COLOR_F ic = Alpha(g_theme.text, np.state == 1 ? 0.8f : 0.45f);
+                g_cv.StrokeRound(R(ix - 8, iy - 6, ix + 8, iy + 3), 2, ic, 1.3f);
+                g_cv.Fill(R(ix - 0.6f, iy + 3, ix + 0.6f, iy + 7), ic);
+                g_cv.Fill(R(ix - 6, iy + 7, ix + 6, iy + 8.2f), ic);
+                g_cv.Circle(ix + 4.5f, iy - 1.5f, 1.2f, ic);
+                bool connecting = g_netConnecting.count(ToLower(np.path)) != 0;
+                D2D1_COLOR_F dot = connecting ? g_theme.accent : np.state == 1 ? Rgb(0x30A46C) : np.state == 2 ? Rgb(0xE5484D) : g_theme.subtext;
+                g_cv.Text(np.name, g_fUi, R(r.left + 38, r.top + 4, r.right - 8, r.top + 26), np.state == 1 ? g_theme.text : Alpha(g_theme.text, 0.7f));
+                g_cv.Circle(r.left + 42, r.top + 34, 3.5f, dot);
+                std::wstring sub = connecting ? L"Connecting\x2026" : np.state == 0 ? L"Checking\x2026" : np.state == 2 ? (np.disconnected ? L"Not connected" : L"Offline")
+                                 : np.total ? FormatSize(np.freeBytes) + L" free of " + FormatSize(np.total) : std::wstring(L"Online");
+                g_cv.Text(sub, g_fSmall, R(r.left + 50, r.top + 25, r.right - 8, r.bottom - 2), g_theme.subtext);
+                if (Hot(ZSideNet, i) && !np.remote.empty()) {
+                    g_cmdTip = np.remote + (np.state == 2 ? (np.disconnected ? L" \x2014 click to connect" : L" \x2014 can't be reached right now") : L"");
+                    g_cmdTipAt = r;
+                }
+                y += 48;
             }
         } else if (sec == 2) {
             for (int i = 0; i < (int)g_config.tags.size(); ++i) {
@@ -3158,6 +3357,15 @@ static int ItemAt(const Pane& t, float x, float y) {
             if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return v;
         }
         return -1;
+    }
+    if (t.viewMode == ViewPhotos) {
+        if (x < 0) return -1;
+        PhotoLayout(t);
+        int r = PhotoRowAt(t, y - t.rcList.top + t.scroll);
+        if (r < 0 || t.photoRows[r].header) return -1;
+        int col = (int)std::floor((x - t.rcList.left - 8) / t.tileW);
+        if (col < 0 || col >= t.photoRows[r].count) return -1;
+        return t.photoRows[r].first + col;
     }
     if (t.viewMode == ViewGrid) {
         if (x < 0) return -1;
@@ -3344,6 +3552,145 @@ static void PaintGrid(Pane& t, int paneIdx, bool active) {
             }
         }
     }
+}
+
+// ---- Photo view: square tiles, newest first, under a heading for each month
+static size_t g_photoReading = 0;   // dates still being read (shown in the heading)
+
+static std::wstring DayText(uint64_t ft) {
+    FILETIME f{(DWORD)(ft & 0xFFFFFFFF), (DWORD)(ft >> 32)}, lf;
+    SYSTEMTIME st{};
+    FileTimeToLocalFileTime(&f, &lf);
+    FileTimeToSystemTime(&lf, &st);
+    wchar_t d[64] = L"", tm[32] = L"";
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_LONGDATE, &st, nullptr, d, 64, nullptr);
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, nullptr, tm, 32);
+    return std::wstring(d) + L", " + tm;
+}
+
+static void PaintPhotos(Pane& t, int paneIdx, bool active) {
+    PhotoLayout(t);
+    ClampScroll(t);
+    bool focusList = active && (g_focus == Focus::List || g_focus == Focus::Rename);
+    float left = t.rcList.left + 8, gap = PhotoGap(), tile = t.tileW - gap;
+    float top = t.rcList.top, viewH = ListViewH(t);
+    if (active) g_rcRenameBox = R(0, 0, 0, 0);
+    int first = std::max(0, PhotoRowAt(t, t.scroll));
+    if (first == 0 && !t.photoRows.empty() && t.photoRows[0].y > t.scroll) first = 0;
+    for (int ri = first; ri < (int)t.photoRows.size(); ++ri) {
+        const Pane::PhotoRow& row = t.photoRows[ri];
+        float y = top + row.y - t.scroll;
+        if (y > top + viewH) break;
+        if (y + row.h < top) continue;
+        if (row.header) {
+            float w = MeasureWidth(row.label, g_fUiSemi);
+            g_cv.Text(row.label, g_fUiSemi, R(left + 2, y + 10, left + 2 + w + 4, y + row.h - 4), g_theme.text);
+            int idx0 = t.view[row.first];
+            const wchar_t* what = PhotoRank(t.items[idx0]) == 0 ? (row.count == 1 ? L" folder" : L" folders")
+                                : PhotoRank(t.items[idx0]) == 1 ? (row.count == 1 ? L" item" : L" items") : (row.count == 1 ? L" file" : L" files");
+            g_cv.Text(WithCommas(row.count) + what, g_fSmall, R(left + 12 + w, y + 12, t.rcList.right - 16, y + row.h - 4), g_theme.subtext);
+            continue;
+        }
+        for (int k = 0; k < row.count; ++k) {
+            int v = row.first + k;
+            int idx = t.view[v];
+            const Item& it = t.items[idx];
+            float x = left + k * (tile + gap);
+            D2D1_RECT_F r = R(x, y, x + tile, y + tile);
+            std::wstring full = ItemPath(t, it);
+            bool sel = t.sel[idx] != 0, hot = g_hotRow == v && g_hotPane == paneIdx && g_drag == Drag::None;
+            bool media = IsPhotoItem(it);
+            ID2D1Bitmap* bmp = media ? ThumbFor(full, std::min(640, (int)(tile * g_scale * 1.35f))) : nullptr;
+            if (bmp) {
+                // fill the square: crop the middle of the picture
+                D2D1_SIZE_F bs = bmp->GetSize();
+                float k2 = std::max(tile / std::max(1.0f, bs.width), tile / std::max(1.0f, bs.height));
+                float sw = tile / k2, sh = tile / k2;
+                D2D1_RECT_F src = R((bs.width - sw) / 2, (bs.height - sh) / 2, (bs.width + sw) / 2, (bs.height + sh) / 2);
+                g_rt->DrawBitmap(bmp, r, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
+                if (IsVideoFile(it.name)) {   // a play mark on videos
+                    float cx = r.right - 16, cy = r.bottom - 16;
+                    g_cv.Circle(cx, cy, 10, D2D1::ColorF(0, 0, 0, 0.55f));
+                    g_cv.Glyph(0xE768, g_fIconSmall, R(cx - 8, cy - 8, cx + 9, cy + 8), D2D1::ColorF(1, 1, 1, 0.95f));
+                }
+            } else {
+                g_cv.Fill(r, g_theme.surface);
+                float isz = std::min(48.0f, tile * 0.4f);
+                DrawItemIcon(it.icon, (r.left + r.right) / 2 - isz / 2, (r.top + r.bottom) / 2 - (media ? 0 : 8), isz, media ? 0.5f : 1.0f);
+                if (!media)
+                    g_cv.Text(DisplayName(it), g_fCenter, R(r.left + 6, r.bottom - 30, r.right - 6, r.bottom - 6),
+                              (it.attrs & FILE_ATTRIBUTE_HIDDEN) ? Alpha(g_theme.text, 0.55f) : g_theme.text);
+            }
+            if (!g_dropFolder.empty() && it.isDir() && _wcsicmp(full.c_str(), g_dropFolder.c_str()) == 0) g_cv.StrokeRound(r, 2, g_theme.accent, 2.5f);
+            if (hot && !sel) g_cv.Fill(r, Alpha(g_theme.text, 0.08f));
+            if (sel) {
+                g_cv.Fill(r, Alpha(g_theme.accent, focusList ? 0.22f : 0.12f));
+                g_cv.StrokeRound(R(r.left + 1.5f, r.top + 1.5f, r.right - 1.5f, r.bottom - 1.5f), 2, g_theme.accent, 3);
+                g_cv.Circle(r.left + 14, r.top + 14, 9, g_theme.accent);
+                g_cv.Glyph(0xE73E, g_fIconSmall, R(r.left + 6, r.top + 6, r.left + 23, r.top + 22), D2D1::ColorF(1, 1, 1, 1));
+            } else if (v == t.focus && focusList) {
+                g_cv.StrokeRound(R(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1), 2, Alpha(g_theme.accent, 0.6f), 1.5f);
+            }
+            DrawTagDot(full, r.right - 10, r.top + 10);
+            if (active && g_focus == Focus::Rename && idx == g_renameItem) {
+                g_rcRenameBox = R(r.left + 4, r.bottom - 30, r.right - 4, r.bottom - 6);
+                g_cv.FillRound(g_rcRenameBox, 4, g_theme.surfaceStrong);
+                g_cv.StrokeRound(g_rcRenameBox, 4, g_theme.accent, 1.2f);
+                g_renameInput.Draw(g_cv, g_fInput, R(g_rcRenameBox.left + 4, g_rcRenameBox.top, g_rcRenameBox.right - 4, g_rcRenameBox.bottom),
+                                   g_theme.text, Alpha(g_theme.accent, 0.4f), g_theme.text, true);
+            } else if (hot && media) {
+                // the name and when it was taken, on a dark strip along the bottom
+                D2D1_RECT_F strip = R(r.left, r.bottom - std::min(44.0f, tile * 0.36f), r.right, r.bottom);
+                g_cv.Fill(strip, D2D1::ColorF(0, 0, 0, 0.55f));
+                uint64_t d = idx < (int)t.photoDate.size() ? t.photoDate[idx] : 0;
+                g_cv.Text(DisplayName(it), g_fSmall, R(strip.left + 8, strip.top + 3, strip.right - 6, strip.top + 20), D2D1::ColorF(1, 1, 1, 0.95f));
+                if (d && tile >= 110) g_cv.Text(DayText(d), g_fSmall, R(strip.left + 8, strip.top + 19, strip.right - 6, strip.bottom - 2), D2D1::ColorF(1, 1, 1, 0.75f));
+            }
+        }
+    }
+}
+
+static void TogglePhotos() {
+    Pane& t = T();
+    if (t.viewMode == ViewSpace) t.spaceSticky = false;
+    t.viewMode = t.viewMode == ViewPhotos ? ViewList : ViewPhotos;
+    BuildView(t);
+    SaveFolderView(t);
+    if (t.viewMode == ViewPhotos) {
+        PhotoLayout(t);
+        size_t media = 0, groups = 0;
+        for (int i : t.view) media += IsPhotoItem(t.items[i]);
+        for (auto& r : t.photoRows) groups += r.header;
+        Log(L"Photo view on: %u items, %u photos and videos, %u groups, %d across", (unsigned)t.view.size(), (unsigned)media, (unsigned)groups, t.gridCols);
+        SetStatus(media ? L"Photo view: newest first, by when each was taken" : L"Photo view: no photos or videos here");
+    }
+    t.scroll = t.scrollTarget = 0;
+    EnsureVisible(t, t.focus);
+    Redraw();
+}
+
+static void PhotoZoom(int dir) {   // bigger (+1) or smaller (-1) tiles
+    g_config.photoSize = std::clamp(g_config.photoSize * (dir > 0 ? 1.2f : 1.0f / 1.2f), 72.0f, 360.0f);
+    ConfigSave();
+    Pane& t = T();
+    EnsureVisible(t, t.focus);
+    Redraw();
+}
+
+static void OnPhotoDates(PhotoDates* pd) {
+    for (auto& d : pd->dates) {
+        std::wstring k = ToLower(d.first);
+        g_photoDates[k] = d.second;
+        g_photoAsked.erase(k);
+    }
+    g_photoReading = pd->done ? 0 : g_photoAsked.size();
+    if (g_photoDates.size() > 200000) g_photoDates.clear();   // (a lot of folders of photos looked at: start over)
+    delete pd;
+    ++g_photoGen;
+    for (auto& tb : g_tabs)
+        for (auto& pn : tb.pane)
+            if (pn.viewMode == ViewPhotos && pn.loaded) BuildView(pn);
+    Redraw();
 }
 
 // ---- Space view: a treemap of what's taking space here
@@ -3552,6 +3899,18 @@ static void PaintPane(Pane& t, int paneIdx, const D2D1_RECT_F& area, bool active
     g_rt->PushAxisAlignedClip(t.rcHeader, D2D1_ANTIALIAS_MODE_ALIASED);
     if (t.viewMode == ViewSpace) {
         g_cv.Text(SpaceHeaderText(t), g_fHeader, R(left + 14, top, right - 12, top + kHeaderH), g_theme.subtext);
+    } else if (t.viewMode == ViewPhotos) {
+        std::wstring h = L"Photos, newest first";
+        if (g_photoReading) h += L"  \x00B7  reading dates\x2026";
+        g_cv.Text(h, g_fHeader, R(left + 14, top, right - 90, top + kHeaderH), g_theme.subtext);
+        // smaller / bigger tiles (also Ctrl + mouse wheel)
+        for (int i = 0; i < 2; ++i) {
+            D2D1_RECT_F r = R(right - 76 + i * 34, top + 5, right - 46 + i * 34, top + kHeaderH - 5);
+            AddZone(ZPhotoSize, i, r, paneIdx);
+            if (HotP(ZPhotoSize, i, paneIdx)) g_cv.FillRound(r, 5, g_theme.hover);
+            g_cv.Glyph(i == 0 ? 0xE71F : 0xE8A3, g_fIconSmall, r, g_theme.subtext);
+            if (HotP(ZPhotoSize, i, paneIdx)) { g_cmdTip = i == 0 ? L"Smaller photos (Ctrl + mouse wheel)" : L"Bigger photos (Ctrl + mouse wheel)"; g_cmdTipAt = r; }
+        }
     } else if (t.viewMode == ViewGrid) {
         float x = left + 12;
         for (int c = 0; c < ColCount; ++c) {
@@ -3627,6 +3986,8 @@ static void PaintPane(Pane& t, int paneIdx, const D2D1_RECT_F& area, bool active
 
     if (t.viewMode == ViewSpace) {
         if (!t.view.empty()) PaintSpace(t, paneIdx, active);
+    } else if (t.viewMode == ViewPhotos) {
+        PaintPhotos(t, paneIdx, active);
     } else if (t.viewMode == ViewGrid) {
         PaintGrid(t, paneIdx, active);
     } else {
@@ -4589,6 +4950,7 @@ static void SidebarMenu(ZoneKind k, int idx, POINT pt) {
     if (k == ZSidePin) path = g_config.pins[idx].path;
     else if (k == ZSideDrive) path = g_drives[idx].root;
     else if (k == ZSideRecent) path = g_config.recentFolders[idx];
+    else if (k == ZSideNet) path = g_net[idx].path;
     else return;
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, 1, L"Open");
@@ -4602,6 +4964,10 @@ static void SidebarMenu(ZoneKind k, int idx, POINT pt) {
         AppendMenuW(m, MF_STRING | (idx == 0 ? MF_GRAYED : 0), 11, L"Move up");
         AppendMenuW(m, MF_STRING | (idx + 1 == (int)g_config.pins.size() ? MF_GRAYED : 0), 12, L"Move down");
         AppendMenuW(m, MF_STRING, 13, L"Unpin");
+    } else if (k == ZSideNet) {
+        if (g_net[idx].disconnected) AppendMenuW(m, MF_STRING, 41, L"Connect");
+        AppendMenuW(m, MF_STRING, 40, L"Check again");
+        AppendMenuW(m, MF_STRING, 14, L"Pin to sidebar");
     } else if (k == ZSideRecent) {
         AppendMenuW(m, MF_STRING, 14, L"Pin to sidebar");
         AppendMenuW(m, MF_STRING, 15, L"Remove from recent");
@@ -4619,9 +4985,11 @@ static void SidebarMenu(ZoneKind k, int idx, POINT pt) {
     UINT cmd = ThemedMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g_hwnd);
     DestroyMenu(m);
     switch (cmd) {
-        case 1: Navigate(T(), path); break;
-        case 2: OpenFolderInNewTab(path, true); break;
+        case 1: if (k == ZSideNet) OpenNetPlace(idx, false); else Navigate(T(), path); break;
+        case 2: if (k == ZSideNet) OpenNetPlace(idx, true); else OpenFolderInNewTab(path, true); break;
         case 6: OpenNewWindow(path, L"", 0, false, nullptr); break;
+        case 40: for (auto& np : g_net) if (np.path == path) np.state = 0; ListNetworkAsync(g_hwnd); ListDrivesAsync(g_hwnd); break;
+        case 41: OpenNetPlace(idx, false); break;
         case 22: EjectDrive(path); break;
         case 23:
             if (const DriveExtra* ex = ExtraOf(path)) {
@@ -4719,6 +5087,7 @@ static void AppMenu(POINT pt) {
     // View ▸
     AppendMenuW(view, MF_POPUP | (DualMode() ? MF_CHECKED : 0), (UINT_PTR)SplitMenu(), L"Split screen");
     AppendMenuW(view, MF_STRING | (T().viewMode == ViewGrid ? MF_CHECKED : 0), 31, L"Grid view\tCtrl+Shift+G");
+    AppendMenuW(view, MF_STRING | (T().viewMode == ViewPhotos ? MF_CHECKED : 0), 37, L"Photo view\tCtrl+Shift+I");
     AppendMenuW(view, MF_STRING | (T().viewMode == ViewSpace ? MF_CHECKED : 0), 34, L"Space view\tCtrl+Shift+S");
     AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(view, MF_STRING | (g_config.showPreview ? MF_CHECKED : 0), 32, L"Preview panel\tCtrl+P");
@@ -4813,6 +5182,7 @@ static void AppMenu(POINT pt) {
         case 4: g_queueOpen = true; g_queueTouched = true; break;
         case 30: ToggleDual(); break;
         case 31: ToggleGrid(); break;
+        case 37: TogglePhotos(); break;
         case 34: ToggleSpace(); break;
         case 36: g_config.showCommandBar = !g_config.showCommandBar; ConfigSave(); break;
         case 35: g_config.stackVersions = !g_config.stackVersions; ConfigSave(); for (auto& tb_ : g_tabs) for (auto& pn : tb_.pane) BuildView(pn); break;
@@ -6004,6 +6374,7 @@ static bool GlobalShortcut(UINT vk, bool ctrl, bool shift, bool alt) {
                       SetStatus(g_config.showHidden ? L"Showing hidden items" : L"Hiding hidden items"); return true;
             case 'Z': if (!shift) { Undo(); return true; } break;
             case 'G': if (shift) ToggleGrid(); else JumpOpen(); return true;
+            case 'I': if (shift) { TogglePhotos(); return true; } break;   // Ctrl+Shift+I: photo view
             case 'S': if (shift) { ToggleSpace(); return true; } break;
             case 'P': if (shift) PaletteOpen(); else TogglePreview(); return true;   // Ctrl+Shift+P: command palette
             case 'B': g_config.showSidebar = !g_config.showSidebar; ConfigSave(); Redraw(); return true;
@@ -6114,6 +6485,29 @@ static void OnKeyDown(UINT vk) {
     }
     if (GlobalShortcut(vk, ctrl, shift, alt)) return;
     Pane& t = T();
+    if (t.viewMode == ViewPhotos && !t.view.empty() && (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT || vk == VK_PRIOR || vk == VK_NEXT)) {
+        PhotoLayout(t);
+        int cur = std::clamp(t.focus < 0 ? 0 : t.focus, 0, (int)t.view.size() - 1), to = cur;
+        if (t.focus < 0) to = 0;
+        else if (vk == VK_LEFT) to = cur - 1;
+        else if (vk == VK_RIGHT) to = cur + 1;
+        else {
+            int r = t.photoRowOf[cur], col = cur - t.photoRows[r].first;
+            float targetY = vk == VK_PRIOR ? t.photoRows[r].y - ListViewH(t) + t.tileH : vk == VK_NEXT ? t.photoRows[r].y + ListViewH(t) - t.tileH : 0;
+            int dir = (vk == VK_UP || vk == VK_PRIOR) ? -1 : 1, nr = r;
+            for (int k = r + dir; k >= 0 && k < (int)t.photoRows.size(); k += dir) {
+                if (t.photoRows[k].header) continue;
+                nr = k;
+                if (vk == VK_UP || vk == VK_DOWN) break;
+                if (dir < 0 ? t.photoRows[k].y <= targetY : t.photoRows[k].y >= targetY) break;
+            }
+            if (nr != r) to = t.photoRows[nr].first + std::min(col, t.photoRows[nr].count - 1);
+            else if (dir > 0) to = (int)t.view.size() - 1;
+            else to = 0;
+        }
+        MoveFocus(t, to, shift, ctrl);
+        return;
+    }
     bool grid = t.viewMode == ViewGrid;
     int step = grid ? std::max(1, t.gridCols) : 1;
     int page = std::max(1, (int)(ListViewH() / ItemRowH(t)) - 1) * step;
@@ -6222,6 +6616,16 @@ static void ApplyMarquee() {
     float y0 = std::min(g_marqueeA.y, g_marqueeB.y), y1 = std::max(g_marqueeA.y, g_marqueeB.y);
     t.sel = g_marqueeBase;
     if (t.sel.size() != t.items.size()) t.sel.assign(t.items.size(), 0);
+    if (t.viewMode == ViewPhotos) {
+        PhotoLayout(t);
+        float x0 = std::min(g_marqueeA.x, g_marqueeB.x), x1 = std::max(g_marqueeA.x, g_marqueeB.x);
+        int c0 = std::max(0, (int)std::floor((x0 - t.rcList.left - 8) / t.tileW)), c1 = (int)std::floor((x1 - t.rcList.left - 8) / t.tileW);
+        for (auto& r : t.photoRows) {
+            if (r.header || r.y + r.h < y0 || r.y > y1) continue;
+            for (int c = c0; c <= c1 && c < r.count; ++c) { t.sel[t.view[r.first + c]] = 1; t.focus = r.first + c; }
+        }
+        return;
+    }
     if (t.viewMode == ViewGrid) {
         float x0 = std::min(g_marqueeA.x, g_marqueeB.x), x1 = std::max(g_marqueeA.x, g_marqueeB.x);
         int r0 = (int)std::floor((y0 - 4) / t.tileH), r1 = (int)std::floor((y1 - 4) / t.tileH);
@@ -6284,9 +6688,9 @@ static void OnLButtonDown(float x, float y, bool dbl) {
         case ZTabClose: case ZNewTab: case ZCapMin: case ZCapMax: case ZCapClose: case ZBack: case ZFwd: case ZUp: case ZRefresh:
         case ZMenu: case ZSearchClear: case ZCrumb: case ZCrumbArrow: case ZCrumbOverflow: case ZSideThisPC: case ZSidePin: case ZSideDrive:
         case ZViewSwitch: case ZUpdatePill: case ZQueueStatus: case ZQueueJobPause: case ZQueueJobCancel: case ZQueueClear: case ZQueueClose:
-        case ZPreviewButton: case ZSideTag: case ZSideSaved: case ZSideRecent: case ZSideSection: case ZPreviewToggle:
+        case ZPreviewButton: case ZSideTag: case ZSideSaved: case ZSideRecent: case ZSideSection: case ZPreviewToggle: case ZSideNet:
         case ZCmd: case ZSideEject: case ZStack: case ZFocusChip: case ZFocusClear: case ZJumpItem: case ZQlPrev: case ZQlNext: case ZQlClose: case ZQlOpen:
-        case ZOverlay: case ZToast: case ZToastAction: case ZToastClose: case ZPalItem: case ZTourNext: case ZTourBack: case ZTourSkip:
+        case ZOverlay: case ZToast: case ZToastAction: case ZToastClose: case ZPalItem: case ZTourNext: case ZTourBack: case ZTourSkip: case ZPhotoSize:
             g_drag = SideReorderable(z.kind) ? Drag::SidePress : Drag::None;
             g_sideDrag = SideDrag{};
             g_dragIdx = z.idx;
@@ -6635,6 +7039,7 @@ static void OnLButtonUp(float x, float y) {
         case ZSideThisPC: if (ctrl) OpenFolderInNewTab(L"", true); else Navigate(t, L""); break;
         case ZSidePin: if (ctrl) OpenFolderInNewTab(g_config.pins[z.idx].path, true); else Navigate(t, g_config.pins[z.idx].path); break;
         case ZSideDrive: if (ctrl) OpenFolderInNewTab(g_drives[z.idx].root, true); else Navigate(t, g_drives[z.idx].root); break;
+        case ZSideNet: if (z.idx >= 0 && z.idx < (int)g_net.size()) OpenNetPlace(z.idx, ctrl); break;
         case ZHeader: {
             if (t.sortColumn == z.idx) t.sortDescending = !t.sortDescending;
             else { t.sortColumn = z.idx; t.sortDescending = z.idx == ColModified || z.idx == ColSize; }
@@ -6648,9 +7053,10 @@ static void OnLButtonUp(float x, float y) {
         }
         case ZViewSwitch:
             if (z.idx == 3) { ToggleSpace(); break; }
+            if (z.idx == 4) { TogglePhotos(); ConfigSave(); WatchActive(); break; }
             if (t.viewMode == ViewSpace) { t.spaceSticky = false; t.viewMode = ViewList; }
             if (z.idx == 0 || z.idx == 1) {
-                if (t.viewMode == ViewGrid) { t.viewMode = ViewList; SaveFolderView(t); }
+                if (t.viewMode == ViewGrid || t.viewMode == ViewPhotos) { t.viewMode = ViewList; SaveFolderView(t); }
                 BuildView(t);
                 SetSplitOn(z.idx == 0);
                 break;
@@ -6661,6 +7067,7 @@ static void OnLButtonUp(float x, float y) {
             WatchActive();
             break;
         case ZPreviewToggle: TogglePreview(); break;
+        case ZPhotoSize: PhotoZoom(z.idx ? 1 : -1); break;
         case ZCmd: CommandClicked(z.idx); break;
         case ZSideEject: if (z.idx >= 0 && z.idx < (int)g_drives.size()) EjectDrive(g_drives[z.idx].root); break;
         case ZStack: if (z.pane >= 0) { Pane& sp = PaneAt(z.pane); StackSet(sp, z.idx, !(sp.stackKeys.count(z.idx) && sp.openStacks.count(sp.stackKeys[z.idx]))); } break;
@@ -6716,6 +7123,7 @@ static void OnMiddleClick(float x, float y) {
         case ZSideThisPC: OpenFolderInNewTab(L"", false); break;
         case ZCrumb: OpenFolderInNewTab(g_crumbs[z.idx].path, false); break;
         case ZSideRecent: OpenFolderInNewTab(g_config.recentFolders[z.idx], false); break;
+        case ZSideNet: if (z.idx >= 0 && z.idx < (int)g_net.size()) OpenNetPlace(z.idx, true); break;
         case ZList: {
             int v = RowAt(y, x);
             if (v >= 0 && t.items[t.view[v]].isDir()) OpenView(t, v, true);
@@ -6737,7 +7145,7 @@ static void OnRightClick(float x, float y) {
     switch (z.kind) {
         case ZTab: case ZTabClose: TabMenu(z.idx, pt); break;
         case ZPaneCaption: case ZPaneClose: case ZPaneSplitter: case ZPaneSplitterH: SplitMenuAt(pt); break;
-        case ZSidePin: case ZSideDrive: case ZSideTag: case ZSideSaved: case ZSideRecent: case ZSideSection: SidebarMenu(z.kind, z.idx, pt); break;
+        case ZSidePin: case ZSideDrive: case ZSideTag: case ZSideSaved: case ZSideRecent: case ZSideSection: case ZSideNet: SidebarMenu(z.kind, z.idx, pt); break;
         case ZHeader: case ZHeaderDiv: HeaderMenu(pt); break;
         case ZList: {
             if (g_focus != Focus::List) SetFocusTo(Focus::List);
@@ -6782,7 +7190,8 @@ static void OnWheel(float x, float y, int delta) {
         UINT lines = 3;
         SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
         if (lines == WHEEL_PAGESCROLL || lines == 0) lines = 3;
-        float step = target->viewMode == ViewGrid ? target->tileH : RowH() * lines;
+        if (target->viewMode == ViewPhotos && (GetKeyState(VK_CONTROL) & 0x8000)) { PhotoZoom(delta > 0 ? 1 : -1); return; }   // Ctrl + wheel: tile size
+        float step = target->viewMode == ViewGrid || target->viewMode == ViewPhotos ? target->tileH : RowH() * lines;
         target->scrollTarget -= delta / 120.0f * step;
         ClampScroll(*target);
         SetTimer(g_hwnd, TIMER_SCROLL, 8, nullptr);
@@ -6932,6 +7341,60 @@ static void OnDrives(std::vector<DriveInfo>* d) {
         g_storageAskedAt = GetTickCount();
         StorageQueryAsync(g_hwnd, roots);
     }
+    Redraw();
+}
+
+static void OnNetwork(std::vector<NetPlace>* v) {
+    static std::wstring said;   // log the list when it changes
+    std::wstring now;
+    for (auto& np : *v) now += np.path + L"=" + std::to_wstring(np.state) + L";";
+    g_net = std::move(*v);
+    delete v;
+    if (now != said) {
+        said = now;
+        Log(L"Network: %u drives and locations", (unsigned)g_net.size());
+        for (auto& np : g_net)
+            Log(L"Network place: %ls (%ls) %ls", np.name.c_str(), np.remote.c_str(), np.state == 1 ? L"online" : np.disconnected ? L"not connected" : L"offline");
+    }
+    Redraw();
+}
+
+// Opens a network drive or location; a mapped drive that isn't connected is connected first
+static void OpenNetPlace(int idx, bool newTab) {
+    NetPlace np = g_net[idx];
+    if (np.disconnected) {
+        std::wstring key = ToLower(np.path);
+        if (g_netConnecting.count(key)) return;
+        g_netConnecting.insert(key);
+        g_netOpenInNewTab[key] = newTab;
+        SetStatus(L"Connecting " + np.name + L"\x2026");
+        NetReconnectAsync(g_hwnd, np.path, np.remote);
+        Redraw();
+        return;
+    }
+    if (newTab) OpenFolderInNewTab(np.path, true);
+    else Navigate(T(), np.path);
+}
+
+static void OnNetReconnect(NetReconnect* r) {
+    std::wstring key = ToLower(r->root);
+    g_netConnecting.erase(key);
+    bool newTab = g_netOpenInNewTab[key];
+    g_netOpenInNewTab.erase(key);
+    std::wstring name = r->root.substr(0, 2);
+    for (auto& np : g_net) if (ToLower(np.path) == key) name = np.name;
+    SetStatus(L"");
+    if (r->error == NO_ERROR) {
+        for (auto& np : g_net) if (ToLower(np.path) == key) { np.disconnected = false; np.state = 1; }
+        if (newTab) OpenFolderInNewTab(r->root, true); else Navigate(T(), r->root);
+    } else if (r->error != ERROR_CANCELLED) {
+        wchar_t msg[512] = L"";
+        FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, r->error, 0, msg, 512, nullptr);
+        NoticeDialog(g_hwnd, L"Couldn't connect " + name, std::wstring(msg) + L"\nCheck that it's turned on and on the same network, then try again.", true);
+    }
+    delete r;
+    ListNetworkAsync(g_hwnd);
+    ListDrivesAsync(g_hwnd);
     Redraw();
 }
 
@@ -8081,6 +8544,7 @@ static void PaletteBuild() {
     add(L"Preview panel", L"Ctrl+P", L"show hide", 0xE8A1, [] { TogglePreview(); });
     add(L"Sidebar", L"Ctrl+B", L"show hide", 0xE700, [] { g_config.showSidebar = !g_config.showSidebar; ConfigSave(); });
     add(L"Grid view", L"Ctrl+Shift+G", L"thumbnails icons tiles", 0xE80A, [] { ToggleGrid(); });
+    add(L"Photo view", L"Ctrl+Shift+I", L"photos pictures images gallery thumbnails months date taken", 0xEB9F, [] { TogglePhotos(); });
     add(L"Space view (what's taking up room)", L"Ctrl+Shift+S", L"treemap size disk", 0xE9F9, [] { ToggleSpace(); });
     add(g_config.showHidden ? L"Hide hidden items" : L"Show hidden items", L"Ctrl+H", nullptr, 0xE7B3, [] {
         g_config.showHidden = !g_config.showHidden; ConfigSave(); for (auto& tb_ : g_tabs) for (auto& pn : tb_.pane) BuildView(pn); });
@@ -8758,7 +9222,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ACTIVATE:
             if (LOWORD(wp) != WA_INACTIVE) {
                 g_activatedAt = GetTickCount();
-                if (g_drivesStale) { g_drivesStale = false; ListDrivesAsync(hwnd); }   // skipped while hidden
+                if (g_drivesStale) { g_drivesStale = false; ListDrivesAsync(hwnd); ListNetworkAsync(hwnd); }   // skipped while hidden
             }
             else { KillTimer(hwnd, TIMER_CLICKRENAME); g_clickRenameRow = -1; }
             Redraw();
@@ -8982,7 +9446,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     // free space on the drives; nobody sees it while Strata is minimized or in the tray
                     // (drives plugged in or removed still arrive as WM_DEVICECHANGE)
                     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) g_drivesStale = true;
-                    else ListDrivesAsync(hwnd);
+                    else { ListDrivesAsync(hwnd); ListNetworkAsync(hwnd); }
                     return 0;
                 case TIMER_MARQUEE: {
                     if (g_drag != Drag::Marquee) { KillTimer(hwnd, TIMER_MARQUEE); return 0; }
@@ -9010,6 +9474,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_STRATA_EJECT: OnEjected(reinterpret_cast<EjectResult*>(lp)); return 0;
         case WM_STRATA_IMAGES: OnImages(reinterpret_cast<ImageProgress*>(lp)); return 0;
         case WM_STRATA_DRIVES: OnDrives(reinterpret_cast<std::vector<DriveInfo>*>(lp)); return 0;
+        case WM_STRATA_PHOTODATES: OnPhotoDates(reinterpret_cast<PhotoDates*>(lp)); return 0;
+        case WM_STRATA_NETWORK: OnNetwork(reinterpret_cast<std::vector<NetPlace>*>(lp)); return 0;
+        case WM_STRATA_NETRECONNECT: OnNetReconnect(reinterpret_cast<NetReconnect*>(lp)); return 0;
         case WM_STRATA_OPDONE: OnOpDone(reinterpret_cast<OpResult*>(lp)); return 0;
         case WM_STRATA_JOBDONE: OnJobDone(reinterpret_cast<JobResult*>(lp)); return 0;
         case WM_STRATA_QUEUEASK: OnQueueAsk(reinterpret_cast<QueueAsk*>(lp)); return 0;
@@ -9240,6 +9707,7 @@ HWND MainCreate(HINSTANCE inst, const std::vector<std::wstring>& openPaths, bool
             case ZSidePin: return g_config.pins[z.idx].path;
             case ZSideDrive: return g_drives[z.idx].root;
             case ZSideRecent: return g_config.recentFolders[z.idx];
+            case ZSideNet: return z.idx < (int)g_net.size() && g_net[z.idx].state == 1 ? g_net[z.idx].path : std::wstring();
             case ZCrumb: return g_crumbs[z.idx].path;
             default: return L"";
         }
@@ -9289,6 +9757,7 @@ HWND MainCreate(HINSTANCE inst, const std::vector<std::wstring>& openPaths, bool
     g_active = std::clamp(active, 0, (int)g_tabs.size() - 1);
     WatchActive();
     ListDrivesAsync(g_hwnd);
+    ListNetworkAsync(g_hwnd);
     SetTimer(g_hwnd, TIMER_DRIVES, 60 * 1000, nullptr);
     if (!g_secondary && (g_config.keepInTray || StartWithWindowsEnabled())) TrayAdd(g_hwnd);
 

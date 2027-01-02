@@ -75,6 +75,7 @@ struct Config {
     bool sidebarTags = true;
     bool sidebarSaved = true;
     float sidebarWidth = 230;
+    float photoSize = 150;                 // photo view tile size (DIPs)
     float previewWidth = 320;
 
     // ---- Browsing

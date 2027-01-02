@@ -47,7 +47,24 @@ struct DriveInfo {
 
 // Enumerate a folder on a worker thread; posts WM_STRATA_LISTING (and later WM_STRATA_ICONS) to notify.
 void ListFolderAsync(HWND notify, int tab, uint64_t gen, const std::wstring& folder);
-// Enumerate drives on a worker thread; posts WM_STRATA_DRIVES.
+// A mapped network drive or a network location (the sidebar's Network section)
+struct NetPlace {
+    std::wstring path;          // "Z:\" or "\\nas\media"
+    std::wstring remote;        // "\\nas\media"
+    std::wstring name;          // "media on nas (Z:)"
+    bool drive = false;         // a mapped drive letter
+    bool disconnected = false;  // a remembered mapped drive that isn't connected now
+    int state = 0;              // 1 online, 2 offline / can't be reached
+    uint64_t total = 0, freeBytes = 0;
+};
+struct NetReconnect { std::wstring root; DWORD error = 0; };
+// Lists mapped drives and network locations and checks each one (with a time limit, on worker threads);
+// posts WM_STRATA_NETWORK with a std::vector<NetPlace>*.
+void ListNetworkAsync(HWND notify);
+// Connects a remembered mapped drive again; posts WM_STRATA_NETRECONNECT with a NetReconnect*.
+void NetReconnectAsync(HWND notify, const std::wstring& letter, const std::wstring& remote);
+// Enumerate drives on a worker thread; posts WM_STRATA_DRIVES. Network drives are checked with a
+// time limit: one that doesn't answer in 1.5 s shows as not ready rather than holding up the list.
 void ListDrivesAsync(HWND notify);
 // Drive display name, e.g. "Local Disk (C:)"
 std::wstring DriveDisplayName(const DriveInfo& d);

@@ -44,6 +44,9 @@ constexpr UINT WM_STRATA_DUPES      = WM_APP + 18; // lParam: DupesBatch* (dupli
 constexpr UINT WM_STRATA_STORAGE    = WM_APP + 19; // lParam: std::vector<DriveExtra>* (drive health / ejectable)
 constexpr UINT WM_STRATA_EJECT      = WM_APP + 20; // lParam: EjectResult* (safely removing a drive finished)
 constexpr UINT WM_STRATA_IMAGES     = WM_APP + 21; // lParam: ImageProgress* (batch image resize/convert)
+constexpr UINT WM_STRATA_NETWORK    = WM_APP + 22; // lParam: std::vector<NetPlace>* (network drives and locations)
+constexpr UINT WM_STRATA_NETRECONNECT = WM_APP + 23; // lParam: NetReconnect* (a mapped drive connected again)
+constexpr UINT WM_STRATA_PHOTODATES = WM_APP + 24; // lParam: PhotoDates* (photo view: when each picture was taken)
 
 // ---- log.cpp ----
 void LogInit();

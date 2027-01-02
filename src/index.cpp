@@ -583,7 +583,7 @@ public:
                     DWORD err = GetLastError();
                     if (err == ERROR_IO_INCOMPLETE) { w.reading = true; continue; }
                     if (err == ERROR_NOTIFY_ENUM_DIR) overflow = true;
-                    else if (!quiet) Log(L"Index: stopped watching %s (error %lu)", w.root.c_str(), err);
+                    else if (!quiet) Log(L"Index: stopped watching %ls (error %lu)", w.root.c_str(), err);
                     if (err == ERROR_NOTIFY_ENUM_DIR) Arm(w);
                     continue;
                 }

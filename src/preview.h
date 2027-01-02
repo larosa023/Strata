@@ -47,4 +47,13 @@ void PreviewHandlerClose();
 bool PreviewHandlerActive();
 
 bool IsTextFile(const std::wstring& path);
+bool IsVideoFile(const std::wstring& path);
+
+// Photo view: reads when each picture (or video) was taken, on a worker thread; posts WM_STRATA_PHOTODATES
+// with a PhotoDates* as it goes. 0 = the file doesn't say.
+struct PhotoDates {
+    std::vector<std::pair<std::wstring, uint64_t>> dates;   // path, FILETIME
+    bool done = false;                                      // nothing more queued
+};
+void PhotoDatesRequest(HWND notify, const std::vector<std::wstring>& paths);
 bool IsImageFile(const std::wstring& path);
