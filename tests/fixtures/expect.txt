@@ -1,0 +1,18 @@
+# file|phrase to search for|where Strata should say it is ("(found)" = found, no page numbers)
+rl.pdf|quarterly revenue|Page 2
+rl.pdf|déjà vu|Page 3
+rl-raw.pdf|second line|Page 2
+lo.pdf|drywall allowance|Page 3
+objstm.pdf|structural steel|Page 2
+lo-pptx.pdf|budget overrun|Page 3
+enc.pdf|revenue|(unreadable: password-protected)
+tex-lua.pdf|waterproofing|Page 4
+tex-xe.pdf|efficient, flooring|Page 1
+t.docx|steel takeoff & rebar|Page 2
+t.xlsx|elevator|Budget, row 14 +1 in 2 sheets
+t.pptx|crane permit|Slide 2
+t.odt|drywall allowance|(found)
+t.ods|shaft framing|Budget, row 14
+t.odp|overrun|Slide 3
+t.txt|needle|Line 4
+t.txt|zebra|(not found)

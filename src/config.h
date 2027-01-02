@@ -79,6 +79,7 @@ struct Config {
 
     // ---- Browsing
     bool showHidden = false;
+    bool hoverPreview = true;             // rest the mouse on a file for a moment: a small preview card
     bool showExtensions = true;
     bool foldersFirst = true;
     bool rememberFolderViews = true;

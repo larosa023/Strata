@@ -2,8 +2,9 @@ name: Build
 
 # Builds Strata.exe, then a launch check opens it on a real Windows machine (the GitHub Windows
 # runner): its window has to open, draw and keep answering with no error box. Only when that passes
-# is a release published. The launch check's screenshots and log are saved with the run as the
-# "launch-check" artifact.
+# is a release published. Then a feature check (scripts/feature-check.ps1) runs Strata's own self-check
+# on the test files in tests/fixtures and uses the newer features in the window; it has to pass too.
+# The screenshots, self-check report and log are saved with the run as the "launch-check" artifact.
 #
 # A release is published automatically when STRATA_VERSION in src/common.h changes on main (or when a
 # v* tag is pushed). Versions with a "-" such as 0.3.0-beta.1 are published as pre-releases (the Beta
@@ -53,6 +54,11 @@ jobs:
 
       - name: Install Zig
         run: pip install ziglang
+
+      - name: Test the document readers (Linux, with AddressSanitizer)
+        run: |
+          g++ -std=c++17 -O1 -g -fsanitize=address,undefined tests/doctext_test.cpp src/doctext.cpp -o dtt
+          ./dtt tests/fixtures
 
       - name: Build Strata.exe
         run: ./build.sh
@@ -110,12 +116,19 @@ jobs:
         shell: pwsh
         run: ./scripts/launch-check.ps1 -Exe dist/Strata.exe -Out launch-check
 
+      - name: Check the features on Windows
+        if: "!(github.event_name == 'workflow_dispatch' && inputs.force_fail)"
+        shell: pwsh
+        run: ./scripts/feature-check.ps1 -Exe dist/Strata.exe -Fixtures tests/fixtures -Out feature-check
+
       - name: Save launch check screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: launch-check
-          path: launch-check/
+          path: |
+            launch-check/
+            feature-check/
           if-no-files-found: warn
 
   # By hand only: records the README preview clip on Windows. The clip and a few stills are printed into the

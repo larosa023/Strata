@@ -16,6 +16,7 @@ struct Item {
     std::wstring path;   // full path for drive rows; empty for normal items
     uint32_t group = 0;  // duplicate finder: which set of identical files this belongs to
     uint8_t cmp = 0;     // folder compare: CmpState (compare.h)
+    std::wstring hit;    // search inside files: where it matched ("Page 3 · …the text around it…")
 };
 
 struct Listing {

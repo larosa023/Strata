@@ -20,6 +20,8 @@
 #include "dialogs.h"
 #include "menu.h"
 #include "visits.h"
+#include "storage.h"
+#include "imagetools.h"
 #include "versions.h"
 #include "treemap.h"
 #include "compare.h"
@@ -142,7 +144,7 @@ enum ZoneKind {
     ZCrumbOverflow, ZSearch, ZSearchClear, ZMenu, ZSideThisPC, ZSidePin, ZSideDrive, ZSideSplitter, ZHeader, ZHeaderDiv,
     ZList, ZScrollbar, ZPaneSplitter, ZPreviewSplitter, ZViewSwitch, ZUpdatePill, ZQueueStatus, ZQueueJobPause, ZQueueJobCancel,
     ZQueueClear, ZQueueClose, ZPreviewButton, ZSideTag, ZSideSaved, ZSideRecent, ZSideSection, ZPreviewToggle,
-    ZCmd, ZStack, ZFocusChip, ZFocusClear, ZJumpItem, ZQlPrev, ZQlNext, ZQlClose, ZQlOpen, ZOverlay, ZToast, ZToastAction, ZToastClose,
+    ZCmd, ZSideEject, ZStack, ZFocusChip, ZFocusClear, ZJumpItem, ZQlPrev, ZQlNext, ZQlClose, ZQlOpen, ZOverlay, ZToast, ZToastAction, ZToastClose,
     ZPaneSplitterH, ZPaneCaption, ZPaneClose, ZPalItem, ZTourNext, ZTourBack, ZTourSkip
 };
 }  // namespace
@@ -499,6 +501,7 @@ static JumpState g_jump;
 namespace {
 struct PalCmd {
     std::wstring name, keys, also;   // also: other words it's found by ("zip" finds "Make a zip")
+    std::wstring note;               // tab search: where the tab is (folder path · window), drawn on the right
     wchar_t glyph = 0;
     bool on = true;
     std::function<void()> run;
@@ -512,6 +515,7 @@ struct PaletteState {
     std::vector<PalHit> hits;
     int sel = 0, top = 0;
     Anim selY;
+    bool tabs = false;               // Ctrl+Shift+A: the list is every open tab, in every Strata window
 };
 }  // namespace
 static PaletteState g_pal;
@@ -534,6 +538,18 @@ static size_t g_overlayZoneStart = (size_t)-1;   // zones from here on belong to
 constexpr UINT_PTR TIMER_TOAST = 15;
 // Slow double-click (click an already-selected item's name, wait) renames it, like File Explorer
 constexpr UINT_PTR TIMER_CLICKRENAME = 16;
+// Hover preview: rest the mouse on a row and a small card with a preview and details pops up
+constexpr UINT_PTR TIMER_HOVERPV = 44;
+namespace {
+struct HoverPv { int pane = -1, row = -1; bool shown = false; DWORD shownAt = 0; POINT at{}; };
+}  // namespace
+static HoverPv g_hpv;
+static void HoverPvHide() {
+    KillTimer(g_hwnd, TIMER_HOVERPV);
+    bool was = g_hpv.shown;
+    g_hpv = HoverPv{};
+    if (was) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
 constexpr UINT_PTR TIMER_REFRESH2 = 17, TIMER_REFRESH3 = 18;   // (reload the third / fourth pane after a change on disk)
 static UINT_PTR RefreshTimer(int slot) {
     static const UINT_PTR ids[kMaxPanes] = {TIMER_REFRESH, TIMER_REFRESH1, TIMER_REFRESH2, TIMER_REFRESH3};
@@ -931,6 +947,7 @@ static void WatchActive() {
 }
 
 static void StartSearch(Pane& t, const std::wstring& query);
+static void SearchInsideFiles();
 
 // Each folder can remember its own sort order and list/grid view
 static void ApplyFolderView(Pane& t) {
@@ -1509,6 +1526,58 @@ static std::wstring QuoteArg(const std::wstring& a) {
 static void ActivateTab(int i);
 
 // Takes tab i out of this window: into the Strata window under the cursor, or a brand-new one.
+// Opens a new Strata window (its own process) showing `left` (and `right` in a second pane when split).
+// `at`: where the cursor is (the window appears under it); null: a little down-right of this window.
+static bool OpenNewWindow(const std::wstring& left, const std::wstring& right, uint32_t color, bool locked, const POINT* at) {
+    WINDOWPLACEMENT wp{sizeof(wp)};
+    GetWindowPlacement(g_hwnd, &wp);
+    RECT cur;
+    GetWindowRect(g_hwnd, &cur);
+    bool big = IsZoomed(g_hwnd) || IsIconic(g_hwnd);
+    int w = big ? wp.rcNormalPosition.right - wp.rcNormalPosition.left : cur.right - cur.left;
+    int h = big ? wp.rcNormalPosition.bottom - wp.rcNormalPosition.top : cur.bottom - cur.top;
+    POINT anchor{cur.left + (int)(40 * g_scale), cur.top + (int)(40 * g_scale)};
+    if (big) anchor = POINT{wp.rcNormalPosition.left + (int)(40 * g_scale), wp.rcNormalPosition.top + (int)(40 * g_scale)};
+    if (at) anchor = *at;
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mi);
+    RECT wa = mi.rcWork;
+    w = std::min(w, (int)(wa.right - wa.left));
+    h = std::min(h, (int)(wa.bottom - wa.top));
+    if (w < (int)(720 * g_scale) || h < (int)(440 * g_scale)) { w = (wa.right - wa.left) * 7 / 10; h = (wa.bottom - wa.top) * 7 / 10; }
+    int x = at ? anchor.x - (int)(140 * g_scale) : anchor.x, y = at ? anchor.y - (int)(20 * g_scale) : anchor.y;
+    x = std::clamp(x, (int)wa.left, std::max((int)wa.left, (int)wa.right - w));
+    y = std::clamp(y, (int)wa.top, std::max((int)wa.top, (int)wa.bottom - h));
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = QuoteArg(exe) + L" --new-window --rect=" + std::to_wstring(x) + L"," + std::to_wstring(y) + L"," + std::to_wstring(w) + L"," +
+                       std::to_wstring(h) + L" " + QuoteArg(L"--left=" + left) + L" " + QuoteArg(L"--right=" + right) + L" --pane=0" +
+                       L" --color=" + std::to_wstring(color) + (locked ? L" --locked" : L"");
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        Log(L"Couldn't open a new window: %lu", GetLastError());
+        SetStatus(L"Couldn't open a new window");
+        return false;
+    }
+    AllowSetForegroundWindow(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// Moves tab i into a new window of its own (right-click a tab > Move to new window)
+static void MoveTabToNewWindow(int i) {
+    if (i < 0 || i >= (int)g_tabs.size()) return;
+    Tab& tab = g_tabs[i];
+    int nextSlot = tab.active + 1 < SplitCount(g_split) ? tab.active + 1 : (tab.active == 0 ? 1 : 0);
+    if (!OpenNewWindow(tab.pane[tab.active].path, tab.pane[nextSlot].path, tab.color, tab.locked, nullptr)) return;
+    if (g_tabs.size() < 2) { PostMessageW(g_hwnd, WM_CLOSE, 1, 0); return; }
+    g_tabs.erase(g_tabs.begin() + i);
+    if (g_active > i || g_active >= (int)g_tabs.size()) g_active = std::max(0, g_active - 1);
+    ActivateTab(g_active);
+}
+
 static void TearOffTab(int i) {
     if (i < 0 || i >= (int)g_tabs.size()) return;
     bool last = g_tabs.size() < 2;
@@ -1534,45 +1603,60 @@ static void TearOffTab(int i) {
         if (moved) PostMessageW(g_hwnd, WM_CLOSE, 1, 0);
         return;
     }
-    if (!moved) {
-        // a new window the size of this one (its normal size if this one is maximized), under the cursor
-        WINDOWPLACEMENT wp{sizeof(wp)};
-        GetWindowPlacement(g_hwnd, &wp);
-        RECT cur;
-        GetWindowRect(g_hwnd, &cur);
-        bool big = IsZoomed(g_hwnd);
-        int w = big ? wp.rcNormalPosition.right - wp.rcNormalPosition.left : cur.right - cur.left;
-        int h = big ? wp.rcNormalPosition.bottom - wp.rcNormalPosition.top : cur.bottom - cur.top;
-        MONITORINFO mi{sizeof(mi)};
-        GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi);
-        RECT wa = mi.rcWork;
-        w = std::min(w, (int)(wa.right - wa.left));
-        h = std::min(h, (int)(wa.bottom - wa.top));
-        if (w < (int)(720 * g_scale) || h < (int)(440 * g_scale)) { w = (wa.right - wa.left) * 7 / 10; h = (wa.bottom - wa.top) * 7 / 10; }
-        int x = pt.x - (int)(140 * g_scale), y = pt.y - (int)(20 * g_scale);
-        x = std::clamp(x, (int)wa.left, std::max((int)wa.left, (int)wa.right - w));
-        y = std::clamp(y, (int)wa.top, std::max((int)wa.top, (int)wa.bottom - h));
-        wchar_t exe[MAX_PATH];
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring cmd = QuoteArg(exe) + L" --new-window --rect=" + std::to_wstring(x) + L"," + std::to_wstring(y) + L"," + std::to_wstring(w) + L"," +
-                           std::to_wstring(h) + L" " + QuoteArg(L"--left=" + left) + L" " + QuoteArg(L"--right=" + right) + L" --pane=0" +
-                           L" --color=" + std::to_wstring(tab.color) + (tab.locked ? L" --locked" : L"");
-        STARTUPINFOW si{sizeof(si)};
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-            Log(L"Couldn't open a new window: %lu", GetLastError());
-            SetStatus(L"Couldn't open a new window");
-            return;
-        }
-        AllowSetForegroundWindow(pi.dwProcessId);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
+    if (!moved && !OpenNewWindow(left, right, tab.color, tab.locked, &pt)) return;
     // gone from here (not to "reopen closed tab")
     g_tabs.erase(g_tabs.begin() + i);
     if (g_active > i || g_active >= (int)g_tabs.size()) g_active = std::max(0, g_active - 1);
     ActivateTab(g_active);
 }
+
+constexpr ULONG_PTR kCopyDataTabList = 0x5356;     // "send me your tabs" (payload: the asking window's handle)
+constexpr ULONG_PTR kCopyDataTabListReply = 0x5357;   // the answer: title \x1f paths \x1f index, one tab per \x1e
+constexpr ULONG_PTR kCopyDataTabActivate = 0x5358;    // "show your tab N"
+namespace {
+struct RemoteTab { HWND window; int index; std::wstring title, paths; int windowNo; };
+}  // namespace
+static std::vector<RemoteTab> g_remoteTabs;
+static int g_remoteWindowNo = 0;
+
+static std::wstring PaneTitle(const Pane& t);
+static std::wstring TabTitle(const Tab& tb);
+static std::wstring TabPaths(const Tab& tb) {
+    std::wstring s;
+    for (int p = 0; p < SplitCount(g_split); ++p) {
+        const std::wstring& path = tb.pane[p].path;
+        if (!s.empty()) s += L"   \x00B7   ";
+        s += path.empty() ? std::wstring(L"This PC") : path;
+    }
+    return s;
+}
+static std::wstring TabListPayload() {
+    std::wstring out;
+    for (int i = 0; i < (int)g_tabs.size(); ++i) {
+        if (!out.empty()) out += L'\x1e';
+        out += TabTitle(g_tabs[i]) + L'\x1f' + TabPaths(g_tabs[i]) + L'\x1f' + std::to_wstring(i);
+    }
+    return out;
+}
+static void AskOtherWindowsForTabs() {
+    g_remoteTabs.clear();
+    g_remoteWindowNo = 1;
+    EnumWindows([](HWND w, LPARAM) -> BOOL {
+        if (w == g_hwnd || !IsWindowVisible(w)) return TRUE;
+        wchar_t cls[64] = {};
+        GetClassNameW(w, cls, 64);
+        if (wcscmp(cls, STRATA_WNDCLASS) != 0) return TRUE;
+        ++g_remoteWindowNo;
+        std::wstring me = std::to_wstring((unsigned long long)(uintptr_t)g_hwnd) + L"|" + std::to_wstring(g_remoteWindowNo);
+        COPYDATASTRUCT cds{kCopyDataTabList, (DWORD)((me.size() + 1) * sizeof(wchar_t)), (PVOID)me.c_str()};
+        DWORD_PTR r = 0;
+        // (its answer arrives as a WM_COPYDATA while this call waits)
+        SendMessageTimeoutW(w, WM_COPYDATA, (WPARAM)g_hwnd, (LPARAM)&cds, SMTO_ABORTIFHUNG, 1500, &r);
+        return TRUE;
+    }, 0);
+}
+
+static void PaletteOpenTabs();
 
 static std::wstring PaneTitle(const Pane& t) {
     if (!t.changedLabel.empty() && t.searchActive) return L"Changed " + t.changedLabel;
@@ -1586,6 +1670,15 @@ static std::wstring PaneTitle(const Pane& t) {
         if (it != g_driveNames.end()) return it->second;
     }
     return PathLeaf(t.path);
+}
+
+static std::wstring TabTitle(const Tab& tb) {
+    std::wstring s;
+    for (int p = 0; p < SplitCount(g_split); ++p) {
+        if (!s.empty()) s += L"  \x00B7  ";
+        s += PaneTitle(tb.pane[p]);
+    }
+    return s.empty() ? PaneTitle(tb.pane[tb.active]) : s;
 }
 
 // ============================================================ opening + commands
@@ -2773,6 +2866,27 @@ static void CommandClicked(int id) {
     Redraw();
 }
 
+// ---- drives: safely removing them, and their health (storage.cpp does the asking)
+static std::map<std::wstring, DriveExtra> g_driveExtra;   // by root ("G:\\")
+static DWORD g_storageAskedAt = 0;
+static std::set<std::wstring> g_ejecting;
+static const DriveExtra* ExtraOf(const std::wstring& root) {
+    auto it = g_driveExtra.find(root);
+    return it == g_driveExtra.end() ? nullptr : &it->second;
+}
+static std::wstring DriveHealthLine(const DriveInfo& d, const DriveExtra& x) {
+    std::wstring s = x.model.empty() ? DriveDisplayName(d) : x.model;
+    if (!x.bus.empty()) s += L"  \x00B7  " + x.bus;
+    if (x.health == 0) s += L"  \x00B7  Healthy";
+    else if (x.health == 1) s += L"  \x00B7  Warning: " + x.healthWhy;
+    else if (x.health == 2) s += L"  \x00B7  Failing: " + x.healthWhy;
+    if (x.tempC >= 0) s += L"  \x00B7  " + std::to_wstring(x.tempC) + L"\x00B0" L"C";
+    if (x.wornPct >= 0) s += L"  \x00B7  " + std::to_wstring(x.wornPct) + L"% worn";
+    return s;
+}
+static void EjectDrive(const std::wstring& root);
+static void PreviewReleaseForEject();   // preview section: closes the Windows preview handler (it can hold a file open)
+
 static void PaintSidebar() {
     float top = ChromeTop(), bottom = g_H - (g_config.showStatusBar ? kStatusH : 0);
     float vis = SidebarW(), w = g_config.sidebarWidth;   // (vis < w while it slides in or out)
@@ -2856,7 +2970,43 @@ static void PaintSidebar() {
                 bool cur = !t.path.empty() && t.path.size() >= 3 && _wcsnicmp(t.path.c_str(), d.root.c_str(), 3) == 0;
                 rowBg(r, (cur && t.path.size() == 3) || dragDim(ZSideDrive, i), Hot(ZSideDrive, i));
                 DrawItemIcon(d.icon, r.left + 10, r.top + 17, 16);
-                g_cv.Text(DriveDisplayName(d), g_fUi, R(r.left + 38, r.top + 4, r.right - 8, r.top + 28), g_theme.text);
+                const DriveExtra* ex = ExtraOf(d.root);
+                float nameRight = r.right - 8;
+                if (ex && ex->health >= 1) {
+                    // a warning dot on the drive icon (yellow: warning, red: failing)
+                    D2D1_COLOR_F dc = ex->health >= 2 ? Rgb(0xE5484D) : Rgb(0xF5A524);
+                    g_cv.Circle(r.left + 25, r.top + 10, 4.5f, SidebarColor());
+                    g_cv.Circle(r.left + 25, r.top + 10, 3.5f, dc);
+                }
+                if (ex && ex->ejectable && d.ready) {
+                    // eject: a triangle over a bar
+                    D2D1_RECT_F eb = R(r.right - 28, r.top + 4, r.right - 4, r.top + 28);
+                    AddZone(ZSideEject, i, eb);
+                    bool hotE = Hot(ZSideEject, i), busy = g_ejecting.count(d.root) != 0;
+                    if (hotE) g_cv.FillRound(eb, 5, g_theme.hover);
+                    D2D1_COLOR_F ec = busy ? g_theme.accent : Alpha(g_theme.text, hotE ? 0.95f : 0.55f);
+                    float cx = (eb.left + eb.right) / 2, cy = (eb.top + eb.bottom) / 2;
+                    ID2D1PathGeometry* tri = nullptr;
+                    if (SUCCEEDED(d2d->CreatePathGeometry(&tri))) {
+                        ID2D1GeometrySink* sk = nullptr;
+                        if (SUCCEEDED(tri->Open(&sk))) {
+                            sk->BeginFigure(D2D1::Point2F(cx, cy - 5), D2D1_FIGURE_BEGIN_FILLED);
+                            sk->AddLine(D2D1::Point2F(cx + 5.5f, cy + 1));
+                            sk->AddLine(D2D1::Point2F(cx - 5.5f, cy + 1));
+                            sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+                            sk->Close();
+                            sk->Release();
+                            g_cv.br->SetColor(ec);
+                            g_rt->FillGeometry(tri, g_cv.br);
+                        }
+                        tri->Release();
+                    }
+                    g_cv.FillRound(R(cx - 5.5f, cy + 3, cx + 5.5f, cy + 5), 0.8f, ec);
+                    nameRight = eb.left - 4;
+                    if (hotE) { g_cmdTip = busy ? L"Ejecting\x2026" : L"Eject " + DriveDisplayName(d); g_cmdTipAt = eb; }
+                }
+                if (ex && Hot(ZSideDrive, i) && (!ex->model.empty() || ex->health >= 0)) { g_cmdTip = DriveHealthLine(d, *ex); g_cmdTipAt = r; }
+                g_cv.Text(DriveDisplayName(d), g_fUi, R(r.left + 38, r.top + 4, nameRight, r.top + 28), g_theme.text);
                 if (d.ready && d.total) {
                     float used = 1.0f - (float)((double)d.freeBytes / (double)d.total);
                     D2D1_RECT_F bar = R(r.left + 38, r.top + 30, r.right - 10, r.top + 34);
@@ -3024,13 +3174,19 @@ static void EmptyState(Pane& t) {
         }
     } else if (t.searchActive && t.searchRunning) {
         glyph = 0xE721;
-        title = L"Searching…";
-        sub = t.path.empty() ? L"Looking through every drive" : L"Looking through " + PaneTitle(t) + L" and its subfolders";
-        if (t.searchScanned) sub += L" (" + WithCommas(t.searchScanned) + L" folders so far)";
+        bool inside = !ParseQuery(t.searchQuery).content.empty();
+        title = inside ? L"Reading documents\x2026" : L"Searching…";
+        sub = t.path.empty() ? (inside ? L"Reading documents on every drive" : L"Looking through every drive")
+                             : (inside ? L"Reading the documents in " : L"Looking through ") + PaneTitle(t) + L" and its subfolders";
+        if (t.searchScanned) sub += L" (" + WithCommas(t.searchScanned) + (inside ? L" files read so far)" : L" folders so far)");
     } else if (t.searchActive) {
         glyph = 0xE721;
         title = L"No results";
         sub = L"Nothing found for \"" + t.searchQuery + L"\"";
+        SearchQuery sq = ParseQuery(t.searchQuery);
+        if (!sq.content.empty())
+            sub = L"No document here has \"" + sq.content + L"\" in it. Strata reads PDFs, Word, Excel, PowerPoint, OpenDocument and text files "
+                  L"(scanned PDFs have no text to find).";
     } else if (!t.tagFilter.empty()) {
         glyph = 0xE8EC;
         title = L"Nothing tagged yet";
@@ -3588,7 +3744,8 @@ static void PaintPane(Pane& t, int paneIdx, const D2D1_RECT_F& area, bool active
                         }
                         break;
                     case ColType:
-                        if (locationCol) g_cv.Text(PathParent(it.path), g_fUi, cell, sc);
+                        if (locationCol && !it.hit.empty()) g_cv.Text(it.hit, g_fUi, cell, sc);   // search inside files: where it matched
+                        else if (locationCol) g_cv.Text(PathParent(it.path), g_fUi, cell, sc);
                         else g_cv.Text(t.types[it.type], g_fUi, cell, sc);
                         break;
                 }
@@ -3624,6 +3781,7 @@ static void PaintPane(Pane& t, int paneIdx, const D2D1_RECT_F& area, bool active
 static void PaintPreview(const D2D1_RECT_F& area);    // preview panel section
 static void PaintToasts();                             // overlays section
 static void PaintOverlays();
+static void PaintHoverPreview();
 static bool JumpKey(UINT vk);
 static void JumpRefresh();
 static void JumpClose();
@@ -4069,7 +4227,11 @@ static void PaintStatus() {
                         L"   ·   " + FormatSize(t.dupesWasted) + L" could be freed   ·   Tools \x25BE selects the extra copies";
             if (t.searchCapped) left += L"   ·   first " + WithCommas(kDupesMaxResults) + L" shown";
         } else if (t.searchActive) {
-            if (t.searchRunning) left += L"   ·   searching" + (t.searchScanned ? L" (" + WithCommas(t.searchScanned) + L" folders)" : std::wstring()) + L"…";
+            if (t.searchRunning) {
+                bool inside = !ParseQuery(t.searchQuery).content.empty();
+                left += (inside ? L"   ·   reading documents" : L"   ·   searching") +
+                        (t.searchScanned ? L" (" + WithCommas(t.searchScanned) + (inside ? L" files)" : L" folders)") : std::wstring()) + L"…";
+            }
             else if (t.searchCapped && t.searchEverything && t.searchTotal) left += L"   ·   first " + WithCommas(total) + L" of " + WithCommas(t.searchTotal);
             else if (t.searchCapped) left += L"   ·   stopped at " + WithCommas(kSearchMaxResults) + L" — be more specific";
             if (t.searchEverything) left += L"   ·   via Everything";
@@ -4271,6 +4433,7 @@ static void Paint() {
     g_rt->BeginDraw();
     g_rt->Clear(g_theme.backdrop ? D2D1::ColorF(0, 0, 0, 0) : g_theme.bottomBg);
     if (!g_tabs.empty()) {
+        g_cmdTip.clear();
         PaintToolbar();
         if (g_config.showCommandBar) PaintCommandBar();
         if (SidebarW() > 0) PaintSidebar();
@@ -4280,6 +4443,7 @@ static void Paint() {
         PaintQueuePanel();
         PaintTitleBar();   // last, so the dragged tab floats over everything
         PaintCommandTip();
+        PaintHoverPreview();
         PaintToasts();
         PaintOverlays();
     }
@@ -4384,6 +4548,7 @@ static void SidebarMenu(ZoneKind k, int idx, POINT pt) {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, 1, L"Open");
     AppendMenuW(m, MF_STRING, 2, L"Open in new tab");
+    AppendMenuW(m, MF_STRING, 6, L"Open in new window");
     AppendMenuW(m, MF_STRING, 3, L"Open terminal here");
     AppendMenuW(m, MF_STRING, 4, L"Copy path");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -4399,6 +4564,10 @@ static void SidebarMenu(ZoneKind k, int idx, POINT pt) {
     } else {
         addMoves(m);
         AppendMenuW(m, MF_STRING, 21, L"Show what's using space");
+        if (const DriveExtra* ex = ExtraOf(path)) {
+            if (ex->ejectable) AppendMenuW(m, MF_STRING, 22, L"Eject");
+            AppendMenuW(m, MF_STRING, 23, L"Drive health\x2026");
+        }
         AppendMenuW(m, MF_STRING, 20, L"Properties");
     }
     AppendMenuW(m, MF_STRING | (DualMode() ? 0 : MF_GRAYED), 5, L"Open in other pane");
@@ -4407,6 +4576,23 @@ static void SidebarMenu(ZoneKind k, int idx, POINT pt) {
     switch (cmd) {
         case 1: Navigate(T(), path); break;
         case 2: OpenFolderInNewTab(path, true); break;
+        case 6: OpenNewWindow(path, L"", 0, false, nullptr); break;
+        case 22: EjectDrive(path); break;
+        case 23:
+            if (const DriveExtra* ex = ExtraOf(path)) {
+                std::wstring name = path.substr(0, 2);
+                for (auto& dr : g_drives) if (dr.root == path) name = DriveDisplayName(dr);
+                std::wstring body;
+                if (!ex->model.empty()) body += ex->model + (ex->bus.empty() ? L"" : L"  (" + ex->bus + L")") + L"\n\n";
+                body += ex->health == 0 ? L"Health: good" : ex->health == 1 ? L"Health: warning \x2014 " + ex->healthWhy :
+                        ex->health == 2 ? L"Health: failing \x2014 " + ex->healthWhy + L". Back up what's on it soon." :
+                        std::wstring(L"Health: this drive doesn't report it");
+                if (ex->tempC >= 0) body += L"\nTemperature: " + std::to_wstring(ex->tempC) + L"\x00B0" L"C";
+                if (ex->wornPct >= 0) body += L"\nLife used: " + std::to_wstring(ex->wornPct) + L"%";
+                if (ex->powerOnHours) body += L"\nPowered on for: " + WithCommas(ex->powerOnHours) + L" hours";
+                NoticeDialog(g_hwnd, name, body, ex->health >= 1);
+            }
+            break;
         case 3: OpenTerminalHere(g_hwnd, path, false); break;
         case 4: CopyPathsToClipboard({path}); break;
         case 10: PinColorMenu(idx, pt); break;
@@ -4428,6 +4614,7 @@ static void TabMenu(int idx, POINT pt) {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, 1, L"New tab\tCtrl+T");
     AppendMenuW(m, MF_STRING, 2, L"Duplicate tab");
+    AppendMenuW(m, MF_STRING, 8, L"Move to new window");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 3, L"Close tab\tCtrl+W");
     AppendMenuW(m, MF_STRING | (g_tabs.size() > 1 ? 0 : MF_GRAYED), 4, L"Close other tabs");
@@ -4446,6 +4633,7 @@ static void TabMenu(int idx, POINT pt) {
     DestroyMenu(m);
     if (cmd >= 20 && cmd < 20 + std::size(kTabColors)) { g_tabs[idx].color = kTabColors[cmd - 20].rgb; Redraw(); return; }
     switch (cmd) {
+        case 8: MoveTabToNewWindow(idx); return;
         case 7:
             g_tabs[idx].locked = !g_tabs[idx].locked;
             SetStatus(g_tabs[idx].locked ? L"Tab locked: folders you open from here appear in new tabs" : L"Tab unlocked");
@@ -4813,6 +5001,64 @@ static std::vector<std::wstring> SelectionOrFocus(const Pane& t) {
     return paths;
 }
 
+// ---- batch image tools (imagetools.cpp does the work on a thread)
+static bool g_imgRunning = false;
+// preset: 0 email 1280 JPG, 1 1920, 2 2560, 3 half, 4 to JPG, 5 to PNG, 6 custom
+static void ResizeImages(int preset) {
+    Pane& t = T();
+    if (!PlainFolder(t)) { SetStatus(L"Open the folder that holds the images first"); return; }
+    if (g_imgRunning) { SetStatus(L"Images are still being made \x2014 wait for those to finish"); return; }
+    ImageJob job;
+    for (auto& p : SelectionOrFocus(t)) if (!IsDirectory(p) && IsImageFile(p)) job.files.push_back(p);
+    if (job.files.empty()) { SetStatus(L"Select some images first"); return; }
+    std::wstring sub = L"Resized";
+    switch (preset) {
+        case 0: job.maxSide = 1280; job.format = 1; job.quality = 0.8f; sub = L"For email"; break;
+        case 1: job.maxSide = 1920; break;
+        case 2: job.maxSide = 2560; break;
+        case 3: job.percent = 50; break;
+        case 4: job.format = 1; job.quality = 0.92f; sub = L"JPG"; break;
+        case 5: job.format = 2; sub = L"PNG"; break;
+        case 6: {
+            std::wstring v = L"1600";
+            if (!TextDialog(g_hwnd, L"Custom size", L"The longest side, in pixels (like 1600), or a percentage (like 40%). Smaller images are left their size.", v, L"Resize")) return;
+            while (!v.empty() && v.back() == L' ') v.pop_back();
+            bool pct = !v.empty() && v.back() == L'%';
+            if (pct) v.pop_back();
+            int n = _wtoi(v.c_str());
+            if (n <= 0 || (pct && n > 400) || (!pct && n > 30000)) { SetStatus(L"That size doesn't look right: try something like 1600 or 40%"); return; }
+            if (pct) job.percent = n; else job.maxSide = n;
+            break;
+        }
+    }
+    job.outDir = PathJoin(t.path, sub);
+    g_imgRunning = true;
+    SetStatus(L"Making " + WithCommas(job.files.size()) + (job.files.size() == 1 ? L" image\x2026" : L" images\x2026"));
+    ImageJobStart(g_hwnd, std::move(job));
+}
+
+static void OnImages(ImageProgress* p) {
+    if (!p->finished) {
+        SetStatus(L"Making images: " + std::to_wstring(p->done) + L" of " + std::to_wstring(p->total) + L"  \x00B7  " + p->current);
+    } else {
+        g_imgRunning = false;
+        SetStatus(L"");
+        int ok = p->done - p->failed;
+        std::wstring where = PathLeaf(p->outDir);
+        if (ok > 0) {
+            std::wstring body = WithCommas(ok) + (ok == 1 ? L" image" : L" images") + L" in \"" + where + L"\"";
+            if (p->bytesIn > p->bytesOut && p->bytesIn) body += L"  \x00B7  " + FormatSize(p->bytesIn) + L" \x2192 " + FormatSize(p->bytesOut);
+            if (p->failed) body += L"  \x00B7  " + std::to_wstring(p->failed) + L" couldn't be read";
+            ShowToast(L"Images ready", body, p->outDir, false);
+        }
+        if (p->failed && (ok == 0 || p->failed == 1))
+            NoticeDialog(g_hwnd, ok == 0 ? L"Couldn't make the images" : L"One image was skipped", p->lastError, true);
+        for (auto& tb : g_tabs) for (auto& pn : tb.pane) if (_wcsicmp(pn.path.c_str(), p->outDir.c_str()) == 0 || _wcsicmp(PathParent(p->outDir).c_str(), pn.path.c_str()) == 0) Load(pn, true);
+    }
+    delete p;
+    Redraw();
+}
+
 static void MakeZip() {
     Pane& t = T();
     if (!PlainFolder(t)) { SetStatus(L"Open the folder that holds the files, then make the zip there"); return; }
@@ -5069,6 +5315,7 @@ enum ItemCmd { IC_OpenLocation = 20, IC_OtherPane = 21, IC_CalcSize = 22, IC_Sav
                IC_SelectAll, IC_OpenWith, IC_Space = 27, IC_Changed = 28, IC_FocusMenu = 29, IC_TerminalAdmin = 30, IC_Zip = 31,
                IC_ExtractOther = 32, IC_Dupes = 33, IC_Compare = 34, IC_CopyDiffs = 35, IC_CopyToSlot = 200, IC_MoveToSlot = 210,
                IC_Open = 180, IC_Cut, IC_Copy, IC_Rename, IC_Delete, IC_ItemProps,
+               IC_NewWindow = 36, IC_SearchInside = 37, IC_ImgEmail = 60, IC_Img1920, IC_Img2560, IC_ImgHalf, IC_ImgJpg, IC_ImgPng, IC_ImgCustom,
                IC_ActionFirst = 300 };
 }  // namespace
 
@@ -5146,6 +5393,7 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
         if (openLocation) MenuAdd(m, X(IC_OpenLocation), L"Open file &location", 0xE838);   // search results
         if (singleDir) {
             MenuAdd(m, X(IC_OpenTab), L"Open in new ta&b\tCtrl+Enter", 0xE8A7);
+            MenuAdd(m, X(IC_NewWindow), L"Open in new &window", 0xE737);
             if (DualMode()) MenuAdd(m, X(IC_OtherPane), L"Open in other pane", 0xE8A0);
         }
         AppendMenuW(m, MF_STRING, kMenuSlotOpenWith, L"Open with");
@@ -5191,12 +5439,29 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
         }
         if (!inArchive && PlainFolder(t)) MenuAdd(zipMenu, X(IC_Zip), L"Add to &zip\tCtrl+Shift+A", 0xF012);
         MenuGroup(m, zipMenu, L"&Zip", 0xF012);
+        int imgCount = 0;
+        if (!inArchive) for (auto& p : paths) imgCount += !IsDirectory(p) && IsImageFile(p);
+        if (imgCount) {
+            HMENU img = CreatePopupMenu();
+            MenuAdd(img, X(IC_ImgEmail), L"Shrink for email (1280 px JPG)", 0xE715);
+            MenuAdd(img, X(IC_Img1920), L"Resize to 1920 px", 0xE740);
+            MenuAdd(img, X(IC_Img2560), L"Resize to 2560 px", 0xE740);
+            MenuAdd(img, X(IC_ImgHalf), L"Half size", 0xE740);
+            AppendMenuW(img, MF_SEPARATOR, 0, nullptr);
+            MenuAdd(img, X(IC_ImgJpg), L"Convert to JPG (HEIC, PNG, WebP\x2026)", 0xE8AB);
+            MenuAdd(img, X(IC_ImgPng), L"Convert to PNG", 0xE8AB);
+            AppendMenuW(img, MF_SEPARATOR, 0, nullptr);
+            MenuAdd(img, X(IC_ImgCustom), L"Custom size\x2026", 0xE70F);
+            std::wstring imgLabel = imgCount == 1 ? L"&Image" : L"&Images (" + std::to_wstring(imgCount) + L")";
+            MenuGroup(m, img, imgLabel.c_str(), 0xEB9F, false);
+        }
         HMENU analyze = CreatePopupMenu();
         if (singleDir && !inArchive) {
             if (SizesAllowed(paths[0])) MenuAdd(analyze, X(IC_CalcSize), L"Calculate size", 0xE9F9);
             if (SizesAllowed(paths[0])) MenuAdd(analyze, X(IC_Space), L"Show what's using space", 0xEB05);
             MenuAdd(analyze, X(IC_Changed), L"What changed inside\x2026", 0xE81C);
             MenuAdd(analyze, X(IC_Dupes), L"Find duplicates inside", 0xE721);
+            MenuAdd(analyze, X(IC_SearchInside), L"Search inside files here\x2026", 0xE8A1);
         }
         MenuGroup(m, analyze, L"A&nalyze", 0xEB05);
         HMENU term = CreatePopupMenu();
@@ -5236,6 +5501,7 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
             case IC_ItemProps: ShowProperties(g_hwnd, paths); break;
             case IC_OpenLocation: Navigate(T(), PathParent(paths[0]), true, PathLeaf(paths[0])); break;
             case IC_OpenTab: OpenFolderInNewTab(paths[0], true); break;
+            case IC_NewWindow: OpenNewWindow(paths[0], L"", 0, false, nullptr); break;
             case IC_Pin: TogglePin(paths[0]); break;
             case IC_Terminal: OpenTerminalHere(g_hwnd, paths[0], false); break;
             case IC_CopyPath: CopyPathsToClipboard(paths); break;
@@ -5248,6 +5514,10 @@ static void ListContextMenu(POINT screenPt, bool onItem) {
             case IC_Extract: ExtractAll(false); break;
             case IC_ExtractOther: ExtractAll(true); break;
             case IC_Zip: MakeZip(); break;
+            case IC_SearchInside: Navigate(T(), paths[0]); SearchInsideFiles(); break;
+            case IC_ImgEmail: case IC_Img1920: case IC_Img2560: case IC_ImgHalf: case IC_ImgJpg: case IC_ImgPng: case IC_ImgCustom:
+                ResizeImages(result - IC_ImgEmail);
+                break;
             case IC_CopyDiffs: CopyDifferences(); break;
             case IC_TerminalAdmin: OpenTerminalHere(g_hwnd, paths[0], true); break;
             case IC_Dupes: Navigate(T(), paths[0]); StartDupes(T()); break;
@@ -5369,13 +5639,24 @@ static void FocusSearch() {
     SetFocusTo(Focus::Search);
 }
 
+// Puts content:"" in the search box with the caret between the quotes: type the words to look for inside files
+static void SearchInsideFiles() {
+    Pane& t = T();
+    t.filter.SetText(L"content:\"\"");
+    t.filter.caret = t.filter.anchor = 9;
+    SetFocusTo(Focus::Search);
+    SetStatus(L"Type words to find inside PDFs, Word, Excel, PowerPoint and text files");
+    Redraw();
+}
+
 static void OnFilterChanged() {
     Pane& t = T();
     bool empty = t.filter.text.find_first_not_of(L' ') == std::wstring::npos;
-    if (t.path.empty() || t.searchActive) {
-        // This PC searches every drive; an active subfolder search follows the text too
+    bool inside = !empty && !ParseQuery(t.filter.text).content.empty();
+    if (t.path.empty() || t.searchActive || inside) {
+        // This PC searches every drive; an active subfolder search follows the text too, and so does content:
         if (empty) EndSearch(t);
-        else SetTimer(g_hwnd, TIMER_SEARCH, t.path.empty() ? 250 : 350, nullptr);
+        else SetTimer(g_hwnd, TIMER_SEARCH, inside ? 600 : t.path.empty() ? 250 : 350, nullptr);
         Redraw();
         return;
     }
@@ -5670,7 +5951,8 @@ static bool GlobalShortcut(UINT vk, bool ctrl, bool shift, bool alt) {
             case VK_NEXT: ActivateTab((g_active + 1) % (int)g_tabs.size()); return true;
             case 'L': BeginPathEdit(); return true;
             case 'F': if (shift) { FocusFilterMenu(MenuPointBelowSearch()); return true; } FocusSearch(); return true;
-            case 'K': case 'E': FocusSearch(); return true;
+            case 'K': if (shift) { SearchInsideFiles(); return true; } FocusSearch(); return true;
+            case 'E': FocusSearch(); return true;
             case 'R': Load(t, true); return true;
             case 'H': if (shift) { ChangedMenu(MenuPointBelowSearch()); return true; }
                       g_config.showHidden = !g_config.showHidden; ConfigSave(); for (auto& tb_ : g_tabs) for (auto& pn : tb_.pane) BuildView(pn);
@@ -5686,6 +5968,7 @@ static bool GlobalShortcut(UINT vk, bool ctrl, bool shift, bool alt) {
             case 'D': if (shift) { ToggleCompare(); return true; } break;
             case 'U': if (shift) { StartDupes(t); return true; } break;
             case 'A': if (shift) { MakeZip(); return true; } break;
+            case 'O': if (shift) { PaletteOpenTabs(); return true; } break;   // find a tab, in any Strata window
             case 'X': if (shift) { ExtractAll(false); return true; } break;
             case VK_OEM_3: TerminalHere(shift); return true;   // Ctrl+` (Ctrl+Shift+` as administrator)
             default: break;
@@ -5758,6 +6041,7 @@ static bool OnInputKey(UINT vk) {
 }
 
 static void OnKeyDown(UINT vk) {
+    HoverPvHide();
     if (g_tour.open) { TourKey(vk); return; }
     if (g_tabTearing && vk == VK_ESCAPE) { g_tabTearing = false; TabGhostHide(); g_drag = Drag::None; ReleaseCapture(); Redraw(); return; }
     KillTimer(g_hwnd, TIMER_CLICKRENAME);
@@ -5845,7 +6129,10 @@ static void OnKeyDown(UINT vk) {
             case 'C': if (shift) CopyPathsToClipboard(SelectedPaths(t)); else DoCopyCut(false); return;
             case 'X': DoCopyCut(true); return;
             case 'V': DoPaste(t.path); return;
-            case 'N': if (shift) NewFolder(); return;
+            case 'N':
+                if (shift) NewFolder();
+                else { Tab& tb = TB(); OpenNewWindow(t.path, tb.pane[tb.active == 0 ? 1 : 0].path, 0, false, nullptr); }   // like File Explorer
+                return;
             default: break;
         }
     }
@@ -5859,6 +6146,15 @@ static Pane& PaneAt(int i) { return TB().pane[i < 0 ? TB().active : i]; }
 static void UpdateHover(float x, float y) {
     Zone z = HitZoneTop(x, y);
     int row = (z.kind == ZList && z.pane >= 0) ? ItemAt(PaneAt(z.pane), x, y) : -1;
+    if (row != g_hpv.row || z.pane != g_hpv.pane) {
+        HoverPvHide();
+        if (row >= 0 && g_config.hoverPreview && g_drag == Drag::None) {
+            g_hpv.row = row;
+            g_hpv.pane = z.pane;
+            SetTimer(g_hwnd, TIMER_HOVERPV, 900, nullptr);
+        }
+    }
+    if (row >= 0 && !g_hpv.shown) { g_hpv.at.x = (LONG)x; g_hpv.at.y = (LONG)y; }   // (once shown, the card stays put)
     if (z.kind != g_hotKind || z.idx != g_hotIdx || row != g_hotRow || z.pane != g_hotPane) {
         g_hotKind = z.kind;
         g_hotIdx = z.idx;
@@ -5903,6 +6199,7 @@ static void ApplyMarquee() {
 static bool g_pressWasSelected = false;
 
 static void OnLButtonDown(float x, float y, bool dbl) {
+    HoverPvHide();
     KillTimer(g_hwnd, TIMER_CLICKRENAME);
     g_clickRenameRow = -1;
     g_pressCanRename = false;
@@ -5943,7 +6240,7 @@ static void OnLButtonDown(float x, float y, bool dbl) {
         case ZMenu: case ZSearchClear: case ZCrumb: case ZCrumbArrow: case ZCrumbOverflow: case ZSideThisPC: case ZSidePin: case ZSideDrive:
         case ZViewSwitch: case ZUpdatePill: case ZQueueStatus: case ZQueueJobPause: case ZQueueJobCancel: case ZQueueClear: case ZQueueClose:
         case ZPreviewButton: case ZSideTag: case ZSideSaved: case ZSideRecent: case ZSideSection: case ZPreviewToggle:
-        case ZCmd: case ZStack: case ZFocusChip: case ZFocusClear: case ZJumpItem: case ZQlPrev: case ZQlNext: case ZQlClose: case ZQlOpen:
+        case ZCmd: case ZSideEject: case ZStack: case ZFocusChip: case ZFocusClear: case ZJumpItem: case ZQlPrev: case ZQlNext: case ZQlClose: case ZQlOpen:
         case ZOverlay: case ZToast: case ZToastAction: case ZToastClose: case ZPalItem: case ZTourNext: case ZTourBack: case ZTourSkip:
             g_drag = SideReorderable(z.kind) ? Drag::SidePress : Drag::None;
             g_sideDrag = SideDrag{};
@@ -6320,6 +6617,7 @@ static void OnLButtonUp(float x, float y) {
             break;
         case ZPreviewToggle: TogglePreview(); break;
         case ZCmd: CommandClicked(z.idx); break;
+        case ZSideEject: if (z.idx >= 0 && z.idx < (int)g_drives.size()) EjectDrive(g_drives[z.idx].root); break;
         case ZStack: if (z.pane >= 0) { Pane& sp = PaneAt(z.pane); StackSet(sp, z.idx, !(sp.stackKeys.count(z.idx) && sp.openStacks.count(sp.stackKeys[z.idx]))); } break;
         case ZFocusChip: if (z.pane >= 0) FocusFilterMenu(pt); break;
         case ZFocusClear: if (z.pane >= 0) SetFocusFilter(PaneAt(z.pane), L"", L""); break;
@@ -6384,6 +6682,7 @@ static void OnMiddleClick(float x, float y) {
 }
 
 static void OnRightClick(float x, float y) {
+    HoverPvHide();
     if (g_tour.open || g_pal.open) return;
     Zone z = HitZoneTop(x, y);
     POINT pt{(LONG)(x * g_scale), (LONG)(y * g_scale)};
@@ -6415,6 +6714,7 @@ static void OnRightClick(float x, float y) {
 }
 
 static void OnWheel(float x, float y, int delta) {
+    HoverPvHide();
     if (g_tour.open) return;
     if (g_pal.open) { PaletteWheel(delta); return; }
     if (g_ql.open) { QuickLookStep(delta > 0 ? -1 : 1); return; }
@@ -6581,6 +6881,64 @@ static void OnDrives(std::vector<DriveInfo>* d) {
     g_driveNames.clear();
     for (auto& dr : g_drives) g_driveNames[dr.root] = DriveDisplayName(dr);
     if (changed) for (auto& tb_ : g_tabs) for (auto& t : tb_.pane) if (t.path.empty() && t.loaded) Load(t, true);
+    if (changed || !g_storageAskedAt || GetTickCount() - g_storageAskedAt > 3 * 60 * 1000) {
+        std::vector<std::wstring> roots;
+        for (auto& dr : g_drives) if (dr.ready) roots.push_back(dr.root);
+        g_storageAskedAt = GetTickCount();
+        StorageQueryAsync(g_hwnd, roots);
+    }
+    Redraw();
+}
+
+static void OnStorage(std::vector<DriveExtra>* v) {
+    for (auto& x : *v) {
+        const DriveExtra* old = ExtraOf(x.root);
+        // say so once when a drive starts reporting trouble
+        if (x.health >= 1 && (!old || old->health < x.health))
+            for (auto& dr : g_drives)
+                if (dr.root == x.root) ShowToast(x.health >= 2 ? L"A drive may be failing" : L"A drive reports a warning", DriveDisplayName(dr) + L": " + x.healthWhy, L"", true);
+        g_driveExtra[x.root] = x;
+    }
+    delete v;
+    Redraw();
+}
+
+// Safely remove a drive: first let go of it here (panes showing it go to This PC), then ask Windows
+static void EjectDrive(const std::wstring& root) {
+    if (g_ejecting.count(root)) return;
+    if (QueueBusy()) { NoticeDialog(g_hwnd, L"Wait for the transfer to finish", L"A copy or move is still running. Eject the drive once it's done.", true); return; }
+    for (auto& tb : g_tabs)
+        for (auto& p : tb.pane)
+            if (p.path.size() >= 3 && _wcsnicmp(p.path.c_str(), root.c_str(), 3) == 0) {
+                bool locked = tb.locked;
+                tb.locked = false;   // (a locked tab still has to let go of the drive)
+                Navigate(p, L"");
+                tb.locked = locked;
+            }
+    SizesCancelPending();
+    PreviewReleaseForEject();
+    WatchActive();
+    g_ejecting.insert(root);
+    std::wstring name = root.substr(0, 2);
+    for (auto& dr : g_drives) if (dr.root == root) name = DriveDisplayName(dr);
+    SetStatus(L"Ejecting " + name + L"\x2026");
+    EjectDriveAsync(g_hwnd, root);
+    Redraw();
+}
+
+static void OnEjected(EjectResult* r) {
+    g_ejecting.erase(r->root);
+    std::wstring name = r->root.substr(0, 2);
+    for (auto& dr : g_drives) if (dr.root == r->root) name = DriveDisplayName(dr);
+    if (r->ok) {
+        SetStatus(L"");
+        ShowToast(L"Safe to remove " + name, L"You can unplug the drive now.", L"", false);
+        ListDrivesAsync(g_hwnd);
+    } else {
+        SetStatus(L"");
+        NoticeDialog(g_hwnd, L"Couldn't eject " + name, r->message, true);
+    }
+    delete r;
     Redraw();
 }
 
@@ -6890,6 +7248,11 @@ static void TogglePreview() {
     ConfigSave();
     PreviewRefresh(true);
     Redraw();
+}
+
+static void PreviewReleaseForEject() {
+    PreviewHandlerClose();
+    g_pv.handlerShown = false;
 }
 
 static void QuickLookShow(bool on) {
@@ -7376,6 +7739,56 @@ static void PaintToasts() {
     }
 }
 
+static bool OverlayOpen() { return g_ql.open || g_jump.open || g_pal.open || g_tour.open; }
+
+static void PaintHoverPreview() {
+    if (!g_hpv.shown || g_hpv.pane < 0 || g_hpv.pane >= SplitCount(g_split) || OverlayOpen()) return;
+    Pane& t = PaneAt(g_hpv.pane);
+    if (g_hpv.row < 0 || g_hpv.row >= (int)t.view.size() || DriveView(t)) return;
+    const Item& it = t.items[t.view[g_hpv.row]];
+    std::wstring path = ItemPath(t, it);
+    float a = Since(g_hpv.shownAt, 140);
+    float w = 272;
+    ID2D1Bitmap* thumb = it.isDir() || !t.archive.empty() ? nullptr : ThumbFor(path, (int)(256 * g_scale));
+    float thumbH = 0, tw = 0;
+    if (thumb) {
+        D2D1_SIZE_F bs = thumb->GetSize();
+        float k = std::min((w - 20) / bs.width, 176.0f / bs.height);
+        tw = bs.width * k;
+        thumbH = bs.height * k;
+    }
+    std::wstring details;
+    if (it.isDir()) {
+        bool ok = false;
+        uint64_t b = DirSize(t, it, ok);
+        details = ok ? L"Folder  \x00B7  " + FormatSize(b) : L"Folder";
+    } else {
+        details = FormatSize(it.size) + L"  \x00B7  " + (it.type >= 0 && it.type < (int)t.types.size() ? t.types[it.type] : L"File");
+    }
+    std::wstring when = L"Modified " + FormatDate(it.modified);
+    float h = 12 + (thumb ? thumbH + 10 : 0) + 22 + 18 + 18 + 10;
+    float x = (float)g_hpv.at.x + 16, y = (float)g_hpv.at.y + 20;
+    if (x + w > g_W - 8) x = std::max(8.0f, (float)g_hpv.at.x - w - 12);
+    if (y + h > g_H - 8) y = std::max(kTitleH + 4.0f, (float)g_hpv.at.y - h - 10);
+    D2D1_RECT_F card = R(x, y + (1 - a) * 6, x + w, y + h + (1 - a) * 6);
+    PushFade(R(card.left - 24, card.top - 24, card.right + 24, card.bottom + 30), a);
+    CardShadow(card, 10, 0.8f);
+    g_cv.FillRound(card, 10, CardColor());
+    g_cv.StrokeRound(card, 10, g_theme.divider, 1);
+    float cy = card.top + 12;
+    if (thumb) {
+        float cx = (card.left + card.right) / 2;
+        g_rt->DrawBitmap(thumb, R(cx - tw / 2, cy, cx + tw / 2, cy + thumbH), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        cy += thumbH + 10;
+    }
+    g_cv.Text(DisplayName(it), g_fUiSemi, R(card.left + 12, cy, card.right - 12, cy + 22), g_theme.text);
+    cy += 22;
+    g_cv.Text(details, g_fSmall, R(card.left + 12, cy, card.right - 12, cy + 18), g_theme.subtext);
+    cy += 18;
+    g_cv.Text(when, g_fSmall, R(card.left + 12, cy, card.right - 12, cy + 18), g_theme.subtext);
+    PopFade();
+}
+
 static void PaintOverlays() {
     if (g_ql.open) { g_overlayZoneStart = g_zones.size(); PaintQuickLook(); }
     else if (g_jump.open) { g_overlayZoneStart = g_zones.size(); PaintJump(); }
@@ -7571,7 +7984,23 @@ static void PaletteBuild() {
     add(L"Next tab", L"Ctrl+Tab", L"switch", 0xE76C, [] { ActivateTab((g_active + 1) % (int)g_tabs.size()); }, g_tabs.size() > 1);
     add(L"Previous tab", L"Ctrl+Shift+Tab", L"switch", 0xE76B, [] { ActivateTab((g_active - 1 + (int)g_tabs.size()) % (int)g_tabs.size()); }, g_tabs.size() > 1);
     add(L"Jump to a folder", L"Ctrl+G", L"go open recent goto", 0xE838, [] { JumpOpen(); });
+    for (auto& dr : g_drives)
+        if (const DriveExtra* ex = ExtraOf(dr.root))
+            if (ex->ejectable && dr.ready) {
+                std::wstring root = dr.root, nm = L"Eject " + DriveDisplayName(dr);
+                PalCmd c;
+                c.name = nm; c.also = L"safely remove unplug usb drive"; c.glyph = 0xE88E;
+                c.run = [root] { EjectDrive(root); };
+                v.push_back(std::move(c));
+            }
+    add(L"Find a tab", L"Ctrl+Shift+O", L"search tabs switch windows list", 0xE71E, [] { PaletteOpenTabs(); });
+    add(L"New window", L"Ctrl+N", L"open window another", 0xE737, [] { Tab& tb = TB(); OpenNewWindow(T().path, tb.pane[tb.active == 0 ? 1 : 0].path, 0, false, nullptr); });
+    add(L"Move this tab to a new window", nullptr, L"tear off detach window", 0xE737, [] { MoveTabToNewWindow(g_active); });
     add(L"Search", L"Ctrl+K", L"find files", 0xE721, [] { FocusSearch(); });
+    add(L"Search inside files", L"Ctrl+Shift+K", L"content text words pdf word excel powerpoint document find in files grep", 0xE8A1, [] { SearchInsideFiles(); });
+    add(L"Shrink images for email", nullptr, L"resize photos compress smaller jpg heic convert", 0xEB9F, [] { ResizeImages(0); });
+    add(L"Convert images to JPG", nullptr, L"heic webp png photos change format", 0xEB9F, [] { ResizeImages(4); });
+    add(L"Resize images\x2026", nullptr, L"scale photos pixels custom size", 0xEB9F, [] { ResizeImages(6); });
     add(L"Type a path", L"Ctrl+L", L"address bar location go to", 0xE8AC, [] { BeginPathEdit(); });
     add(L"Go back", L"Alt+Left", L"previous folder history", 0xE72B, [] { GoBack(T()); }, !t.back.empty());
     add(L"Go forward", L"Alt+Right", L"history", 0xE72A, [] { GoForward(T()); }, !t.fwd.empty());
@@ -7701,8 +8130,54 @@ static void PaletteRefresh() {
     Redraw();
 }
 
+static void PaletteOpenTabs() {
+    if (g_tabs.empty()) return;
+    if (g_ql.open) QuickLookShow(false);
+    if (g_jump.open) JumpClose();
+    if (g_focus == Focus::Rename) CommitRename(true);
+    auto& v = g_pal.cmds;
+    v.clear();
+    AskOtherWindowsForTabs();
+    int folderGlyph = 0xE8B7;
+    for (int i = 0; i < (int)g_tabs.size(); ++i) {
+        PalCmd c;
+        c.name = TabTitle(g_tabs[i]);
+        c.also = TabPaths(g_tabs[i]);
+        c.note = std::wstring(i == g_active ? L"current tab" : L"this window");
+        c.glyph = (wchar_t)folderGlyph;
+        c.run = [i] { if (i < (int)g_tabs.size()) ActivateTab(i); };
+        v.push_back(std::move(c));
+    }
+    for (auto& rt : g_remoteTabs) {
+        PalCmd c;
+        c.name = rt.title;
+        c.also = rt.paths;
+        c.note = L"window " + std::to_wstring(rt.windowNo);
+        c.glyph = 0xE737;   // another window
+        HWND w = rt.window;
+        int idx = rt.index;
+        c.run = [w, idx] {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(w, &pid);
+            AllowSetForegroundWindow(pid);
+            std::wstring n = std::to_wstring(idx);
+            COPYDATASTRUCT cds{kCopyDataTabActivate, (DWORD)((n.size() + 1) * sizeof(wchar_t)), (PVOID)n.c_str()};
+            DWORD_PTR r = 0;
+            SendMessageTimeoutW(w, WM_COPYDATA, (WPARAM)g_hwnd, (LPARAM)&cds, SMTO_ABORTIFHUNG, 2000, &r);
+        };
+        v.push_back(std::move(c));
+    }
+    g_pal.tabs = true;
+    g_pal.open = true;
+    g_pal.openedAt = GetTickCount();
+    g_pal.input.SetText(L"");
+    PaletteRefresh();
+    SetFocusTo(Focus::Palette);
+}
+
 static void PaletteOpen() {
     if (g_tabs.empty()) return;
+    g_pal.tabs = false;
     if (g_ql.open) QuickLookShow(false);
     if (g_jump.open) JumpClose();
     if (g_focus == Focus::Rename) CommitRename(true);
@@ -7751,6 +8226,7 @@ static bool PaletteKey(UINT vk) {
         default: break;
     }
     if (ctrl && shift && vk == 'P') { PaletteClose(); return true; }
+    if (ctrl && shift && vk == 'O') { PaletteClose(); return true; }
     bool handled = false;
     bool changed = g_pal.input.OnKey(g_hwnd, vk, handled);
     if (changed) PaletteRefresh();
@@ -7819,7 +8295,8 @@ static void PaintPalette() {
     g_cv.Glyph(0xE756, g_fIcon, R(card.left + 14, card.top, card.left + 40, card.top + inputH), g_theme.accent);
     D2D1_RECT_F ib = R(card.left + 48, card.top + 8, card.right - 16, card.top + inputH - 8);
     if (g_pal.input.text.empty())
-        g_cv.Text(L"Type what you want to do \x2014 \"split\", \"zip\", \"hidden\", \"theme\" \x2026", g_fUi, ib, Alpha(g_theme.subtext, 0.8f));
+        g_cv.Text(g_pal.tabs ? L"Find a tab \x2014 type part of a folder name or path" : L"Type what you want to do \x2014 \"split\", \"zip\", \"hidden\", \"theme\" \x2026",
+                  g_fUi, ib, Alpha(g_theme.subtext, 0.8f));
     g_pal.input.Draw(g_cv, g_fInput, ib, g_theme.text, Alpha(g_theme.accent, 0.35f), g_theme.text, g_focus == Focus::Palette);
     g_cv.Fill(R(card.left + 12, card.top + inputH, card.right - 12, card.top + inputH + 0.5f), g_theme.divider);
     float y0 = card.top + inputH + 5;
@@ -7842,6 +8319,14 @@ static void PaintPalette() {
         float cy = (row.top + row.bottom) / 2;
         if (c.glyph) g_cv.Glyph(c.glyph, g_fIcon, R(row.left + 8, row.top, row.left + 36, row.bottom), Alpha(i == g_pal.sel ? g_theme.accent : g_theme.subtext, al));
         float kw = DrawKeys(c.keys, row.right - 12, cy, al);
+        if (!c.note.empty()) {
+            // tab search: the tab's folders, then which window it's in
+            float nw = std::min(MeasureWidth(c.note, g_fSmall) + 4, 120.0f);
+            g_cv.Text(c.note, g_fSmallRight, R(row.right - 12 - nw, row.top, row.right - 12, row.bottom), Alpha(i == g_pal.sel ? g_theme.accent : g_theme.subtext, 0.9f));
+            float nameW = std::min(MeasureWidth(c.name, g_fUi) + 14, (row.right - row.left) * 0.45f);
+            g_cv.Text(c.also, g_fSmall, R(row.left + 44 + nameW, row.top, row.right - 24 - nw, row.bottom), Alpha(g_theme.subtext, 0.75f));
+            kw = (row.right - row.left) - 44 - nameW + 8;
+        }
         TextHighlighted(c.name, g_fUi, R(row.left + 44, row.top + 10, row.right - 20 - kw, row.bottom), Alpha(g_theme.text, al), g_theme.accent, h.hl);
     }
     if (n > kPalRows) {
@@ -7850,9 +8335,9 @@ static void PaintPalette() {
         float ty = y0 + (listH - th) * g_pal.top / std::max(1, n - kPalRows);
         g_cv.FillRound(R(card.right - 5, ty, card.right - 2, ty + th), 1.5f, Alpha(g_theme.text, 0.2f));
     }
-    std::wstring foot = L"\x2191\x2193 choose   \x00B7   Enter run   \x00B7   Esc close";
+    std::wstring foot = g_pal.tabs ? L"\x2191\x2193 choose   \x00B7   Enter go to the tab   \x00B7   Esc close" : L"\x2191\x2193 choose   \x00B7   Enter run   \x00B7   Esc close";
     g_cv.Text(foot, g_fSmall, R(card.left + 20, card.bottom - footH, card.right - 16, card.bottom - 6), Alpha(g_theme.subtext, 0.75f));
-    g_cv.Text(std::to_wstring(n) + (n == 1 ? L" action" : L" actions"), g_fSmallRight, R(card.left + 20, card.bottom - footH, card.right - 18, card.bottom - 6),
+    g_cv.Text(std::to_wstring(n) + (g_pal.tabs ? (n == 1 ? L" tab" : L" tabs") : (n == 1 ? L" action" : L" actions")), g_fSmallRight, R(card.left + 20, card.bottom - footH, card.right - 18, card.bottom - 6),
               Alpha(g_theme.subtext, 0.6f));
     PopFade();
     g_rt->SetTransform(old);
@@ -8271,6 +8756,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSEMOVE: OnMouseMove(Px2Dip(GET_X_LPARAM(lp)), Px2Dip(GET_Y_LPARAM(lp))); return 0;
         case WM_MOUSELEAVE:
             g_tracking = false;
+            HoverPvHide();
             if (g_drag == Drag::None && (g_hotKind != ZNone || g_hotRow >= 0)) { g_hotKind = ZNone; g_hotIdx = -1; g_hotRow = -1; Redraw(); }
             return 0;
         case WM_LBUTTONDOWN: OnLButtonDown(Px2Dip(GET_X_LPARAM(lp)), Px2Dip(GET_Y_LPARAM(lp)), false); return 0;
@@ -8354,6 +8840,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if (wp == TIMER_UPDATE_CHECK) { AutoUpdateOnTimer(); return 0; }
             if (wp == TIMER_TOAST) { ExpireToasts(); return 0; }
+            if (wp == TIMER_HOVERPV) {
+                KillTimer(hwnd, TIMER_HOVERPV);
+                // only list view (grid already shows pictures), only when nothing else is going on
+                if (g_hpv.row >= 0 && g_hpv.pane >= 0 && g_hpv.pane < SplitCount(g_split) && PaneAt(g_hpv.pane).viewMode == ViewList &&
+                    g_drag == Drag::None && !OverlayOpen() && g_focus != Focus::Rename && GetForegroundWindow() == hwnd &&
+                    GetKeyState(VK_LBUTTON) >= 0 && GetKeyState(VK_RBUTTON) >= 0) {
+                    g_hpv.shown = true;
+                    g_hpv.shownAt = GetTickCount();
+                    Redraw();
+                }
+                return 0;
+            }
             if (wp == TIMER_CLICKRENAME) {
                 KillTimer(hwnd, TIMER_CLICKRENAME);
                 Pane& t = T();
@@ -8463,6 +8961,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_STRATA_LISTING: OnListing(reinterpret_cast<Listing*>(lp)); return 0;
         case WM_STRATA_ICONS: OnIcons(reinterpret_cast<IconBatch*>(lp)); return 0;
+        case WM_STRATA_STORAGE: OnStorage(reinterpret_cast<std::vector<DriveExtra>*>(lp)); return 0;
+        case WM_STRATA_EJECT: OnEjected(reinterpret_cast<EjectResult*>(lp)); return 0;
+        case WM_STRATA_IMAGES: OnImages(reinterpret_cast<ImageProgress*>(lp)); return 0;
         case WM_STRATA_DRIVES: OnDrives(reinterpret_cast<std::vector<DriveInfo>*>(lp)); return 0;
         case WM_STRATA_OPDONE: OnOpDone(reinterpret_cast<OpResult*>(lp)); return 0;
         case WM_STRATA_JOBDONE: OnJobDone(reinterpret_cast<JobResult*>(lp)); return 0;
@@ -8510,6 +9011,44 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COPYDATA: {
             auto* cds = reinterpret_cast<COPYDATASTRUCT*>(lp);
             if (SearchHandleCopyData(hwnd, cds)) return TRUE;
+            if (cds && cds->dwData == kCopyDataTabList) {
+                // another Strata window wants our tabs for its tab search: answer with a message of our own
+                std::wstring who(reinterpret_cast<const wchar_t*>(cds->lpData), cds->cbData / sizeof(wchar_t));
+                while (!who.empty() && who.back() == 0) who.pop_back();
+                size_t bar = who.find(L'|');
+                HWND asker = (HWND)(uintptr_t)_wcstoui64(who.substr(0, bar).c_str(), nullptr, 10);
+                std::wstring payload = (bar == std::wstring::npos ? L"0" : who.substr(bar + 1)) + L'\x1d' + TabListPayload();
+                COPYDATASTRUCT reply{kCopyDataTabListReply, (DWORD)((payload.size() + 1) * sizeof(wchar_t)), (PVOID)payload.c_str()};
+                DWORD_PTR r = 0;
+                if (IsWindow(asker)) SendMessageTimeoutW(asker, WM_COPYDATA, (WPARAM)hwnd, (LPARAM)&reply, SMTO_ABORTIFHUNG, 1000, &r);
+                return TRUE;
+            }
+            if (cds && cds->dwData == kCopyDataTabListReply) {
+                std::wstring all(reinterpret_cast<const wchar_t*>(cds->lpData), cds->cbData / sizeof(wchar_t));
+                while (!all.empty() && all.back() == 0) all.pop_back();
+                size_t gs = all.find(L'\x1d');
+                int windowNo = _wtoi(all.substr(0, gs).c_str());
+                std::wstring list = gs == std::wstring::npos ? L"" : all.substr(gs + 1);
+                size_t a = 0;
+                while (a < list.size()) {
+                    size_t b = list.find(L'\x1e', a);
+                    if (b == std::wstring::npos) b = list.size();
+                    std::wstring rec = list.substr(a, b - a);
+                    size_t f1 = rec.find(L'\x1f'), f2 = f1 == std::wstring::npos ? f1 : rec.find(L'\x1f', f1 + 1);
+                    if (f2 != std::wstring::npos)
+                        g_remoteTabs.push_back({(HWND)wp, _wtoi(rec.substr(f2 + 1).c_str()), rec.substr(0, f1), rec.substr(f1 + 1, f2 - f1 - 1), windowNo});
+                    a = b + 1;
+                }
+                return TRUE;
+            }
+            if (cds && cds->dwData == kCopyDataTabActivate) {
+                std::wstring n(reinterpret_cast<const wchar_t*>(cds->lpData), cds->cbData / sizeof(wchar_t));
+                int i = _wtoi(n.c_str());
+                if (i >= 0 && i < (int)g_tabs.size()) ActivateTab(i);
+                ShowMainWindow();
+                Redraw();
+                return TRUE;
+            }
             if (cds && cds->dwData == kCopyDataTabMove) {
                 std::wstring all(reinterpret_cast<const wchar_t*>(cds->lpData), cds->cbData / sizeof(wchar_t));
                 while (!all.empty() && all.back() == 0) all.pop_back();

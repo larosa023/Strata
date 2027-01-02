@@ -78,6 +78,9 @@ SearchQuery ParseQuery(const std::wstring& text) {
                 q.modifiedAfter = YearFt(y, m);
                 q.modifiedBefore = m == 12 ? YearFt(y + 1) : YearFt(y, m + 1);
             }
+        } else if (key == L"content" || key == L"inside" || key == L"text") {
+            if (!val.empty()) q.content = q.content.empty() ? val : q.content + L" " + val;
+            q.filesOnly = true;
         } else if (key == L"tag") {
             q.tag = val;
         } else if (t == L"folder:" || t == L"folders:") {

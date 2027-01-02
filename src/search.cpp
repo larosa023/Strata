@@ -267,8 +267,14 @@ static void IndexThread(HWND notify, int tab, uint64_t gen, std::vector<std::wst
     CoUninitialize();
 }
 
+void ContentSearchThread(HWND notify, int tab, uint64_t gen, std::vector<std::wstring> roots, std::wstring query, std::vector<std::wstring> allDrives);
+
 void SearchAsync(HWND notify, int tab, uint64_t gen, const std::vector<std::wstring>& roots, const std::wstring& query) {
     MarkLatest(tab, gen);
+    if (!ParseQuery(query).content.empty()) {   // words inside files: always read them ourselves
+        std::thread(ContentSearchThread, notify, tab, gen, roots, query, roots.empty() ? AllDriveRoots() : std::vector<std::wstring>()).detach();
+        return;
+    }
     if (g_config.useEverything && EverythingQuery(notify, tab, gen, roots, query)) return;
     if (IndexReady()) { std::thread(IndexThread, notify, tab, gen, roots, query).detach(); return; }
     std::thread(ScanThread, notify, tab, gen, roots, query).detach();

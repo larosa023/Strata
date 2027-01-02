@@ -104,7 +104,7 @@ static const BoolField kBools[] = {
     {L"respectHighContrast", &Config::respectHighContrast}, {L"showSidebar", &Config::showSidebar},
     {L"showPreview", &Config::showPreview}, {L"showStatusBar", &Config::showStatusBar}, {L"showCommandBar", &Config::showCommandBar}, {L"showNavButtons", &Config::showNavButtons},
     {L"showViewSwitch", &Config::showViewSwitch}, {L"sidebarRecent", &Config::sidebarRecent}, {L"sidebarTags", &Config::sidebarTags},
-    {L"sidebarSaved", &Config::sidebarSaved}, {L"showHidden", &Config::showHidden}, {L"showExtensions", &Config::showExtensions},
+    {L"sidebarSaved", &Config::sidebarSaved}, {L"showHidden", &Config::showHidden}, {L"hoverPreview", &Config::hoverPreview}, {L"showExtensions", &Config::showExtensions},
     {L"foldersFirst", &Config::foldersFirst}, {L"rememberFolderViews", &Config::rememberFolderViews}, {L"folderSizes", &Config::folderSizes},
     {L"folderSizesNetwork", &Config::folderSizesNetwork}, {L"confirmDelete", &Config::confirmDelete}, {L"verifyCopies", &Config::verifyCopies},
     {L"skipErrors", &Config::skipErrors}, {L"useEverything", &Config::useEverything}, {L"useIndex", &Config::useIndex},

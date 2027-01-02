@@ -1,6 +1,7 @@
 // Strata - search query parsing shared by every search engine
 //   words (all must match the name), *.pdf / report?.docx wildcards, and filters:
 //   type:pdf  type:pdf,docx  size:>50mb  size:<1kb  modified:7d  modified:2026  tag:urgent  folder:  file:
+//   content:"retaining wall"  (also inside: / text:) - words inside PDFs, Office files and text files
 #pragma once
 #include "common.h"
 
@@ -12,7 +13,8 @@ struct SearchQuery {
     uint64_t modifiedBefore = UINT64_MAX;
     std::wstring tag;                     // tag name or id (checked on the UI thread)
     bool foldersOnly = false, filesOnly = false;
-    bool Empty() const { return words.empty() && exts.empty() && minSize == 0 && maxSize == UINT64_MAX && !modifiedAfter && tag.empty() && !foldersOnly && !filesOnly; }
+    std::wstring content;                 // content:"phrase" - text inside documents (lowercase)
+    bool Empty() const { return words.empty() && exts.empty() && minSize == 0 && maxSize == UINT64_MAX && !modifiedAfter && tag.empty() && !foldersOnly && !filesOnly && content.empty(); }
     bool Match(const std::wstring& nameLower, bool isDir, uint64_t size, const FILETIME& modified) const;
     std::wstring ToEverything() const;    // the same query in Everything's syntax (tag excluded)
 };

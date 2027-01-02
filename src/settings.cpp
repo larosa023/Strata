@@ -199,6 +199,8 @@ static void BuildLayout(std::vector<Ctl>& v) {
     v.push_back(Ctl{CType::LayoutGrid});
     v.push_back(Header(L"Show"));
     v.push_back(Toggle(L"Sidebar", L"Ctrl+B", [] { return g_config.showSidebar; }, [](bool b) { g_config.showSidebar = b; Changed(); }));
+    v.push_back(Toggle(L"Hover previews", L"Rest the mouse on a file for a moment to see a small preview with its size and date.",
+                       [] { return g_config.hoverPreview; }, [](bool b) { g_config.hoverPreview = b; Changed(); }));
     v.push_back(Toggle(L"Stack file versions", L"Plans_rev1, Plans_rev2 and Plans rev 3 show as one row with the newest on top. Click the "
                        L"\"versions\" pill (or press →) to see the older ones.",
                        [] { return g_config.stackVersions; }, [](bool b) { g_config.stackVersions = b; Changed(); }));

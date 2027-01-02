@@ -41,6 +41,9 @@ constexpr UINT WM_STRATA_TRAY       = WM_APP + 15; // tray icon callback
 constexpr UINT WM_STRATA_INDEX      = WM_APP + 16; // whole-PC index progress
 constexpr UINT WM_STRATA_COMPARE    = WM_APP + 17; // lParam: CompareCheck* (folder compare: one folder or file checked)
 constexpr UINT WM_STRATA_DUPES      = WM_APP + 18; // lParam: DupesBatch* (duplicate finder progress / results)
+constexpr UINT WM_STRATA_STORAGE    = WM_APP + 19; // lParam: std::vector<DriveExtra>* (drive health / ejectable)
+constexpr UINT WM_STRATA_EJECT      = WM_APP + 20; // lParam: EjectResult* (safely removing a drive finished)
+constexpr UINT WM_STRATA_IMAGES     = WM_APP + 21; // lParam: ImageProgress* (batch image resize/convert)
 
 // ---- log.cpp ----
 void LogInit();

@@ -54,6 +54,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         else if (a == L"--restore-explorer") restoreExplorer = true;
         else if (a == L"--wait-old") waitOld = true;
         else if (a == L"--updated" || a == L"--rolled-back") ++i;   // value handled by the updater
+        else if (a == L"--self-check" && i + 2 < argc) {   // test run for the release workflow (selfcheck.cpp)
+            int RunSelfCheck(const std::wstring& dir, const std::wstring& reportPath);
+            int code = RunSelfCheck(argv[i + 1], argv[i + 2]);
+            LocalFree(argv);
+            return code;
+        }
         else if (a == L"--new-window") nw.active = true;
         else if (a.rfind(L"--left=", 0) == 0) nw.left = after(a, L"--left=");
         else if (a.rfind(L"--right=", 0) == 0) nw.right = after(a, L"--right=");
